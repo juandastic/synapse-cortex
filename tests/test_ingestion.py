@@ -66,11 +66,16 @@ async def test_episode_preserves_user_details_and_limits_assistant_noise(ingest_
         )
     )
     service = IngestionService(graph, "test-model")
-    service._summarize_episode = AsyncMock()
+    service._summarize_episode = AsyncMock(return_value=None)
     create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
     await service._process_background(ingest_request.jobId, ingest_request)
     args = graph.add_episode.await_args.kwargs
     assert args["group_id"] == "owner"
+    guidance = args["custom_extraction_instructions"]
+    assert "events the User describes" in guidance
+    assert "Do not turn suggestions or interpretations by Assistant into facts" in guidance
+    assert "do not use it as the event date" in guidance
+    assert "Returning no relations is valid" in guidance
     assert long_user in args["episode_body"]
     assert "verbose " * 100 not in args["episode_body"]
     assert args["episode_body"].endswith("...")

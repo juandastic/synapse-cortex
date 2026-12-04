@@ -44,6 +44,17 @@ MIN_TOTAL_CHARS = 5
 # assistant responses are verbose and add noise to entity extraction.
 ASSISTANT_TRUNCATE_LIMIT = 300
 
+EPISODE_EXTRACTION_INSTRUCTIONS = (
+    "Treat concrete events the User describes, such as a wedding or a trip, as entities that "
+    "can connect the User to the experience. Preserve what the User said, decided, or felt "
+    "about the event, including details that do not name a person or place, when supported "
+    "by the episode. Attribute perceptions, emotions, and uncertainty to the speaker. "
+    "Do not turn suggestions or interpretations by Assistant into facts about the User. "
+    "The reference time is when the session closed; do not use it as the event date or "
+    "infer an exact calendar date from relative or ambiguous wording. Keep such wording "
+    "as reported. Returning no relations is valid when the episode provides no evidence."
+)
+
 SUMMARY_PROMPT = (
     "Summarize this conversation in 2-3 sentences in the same language as the conversation. "
     "Focus on: key topics discussed, decisions made, and any important insights. "
@@ -131,6 +142,7 @@ class IngestionService:
                         source=EpisodeType.message,
                         source_description="Chat conversation from Synapse AI Chat application",
                         group_id=request.userId,
+                        custom_extraction_instructions=EPISODE_EXTRACTION_INSTRUCTIONS,
                         reference_time=datetime.fromtimestamp(
                             request.metadata.sessionEndedAt / 1000
                         ),

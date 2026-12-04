@@ -4,8 +4,8 @@ import re
 
 RAG_HEADER = (
     "\n\n### RELEVANT EPISODIC MEMORY FOR THIS TURN ###\n"
-    "(The following facts and entities were retrieved from the user's "
-    "graph memory based on the current conversation context. "
+    "(The following facts, entities, and conversation excerpts were retrieved "
+    "from the user's memory based on the current conversation context. "
     "Use them if relevant.)\n\n"
 )
 _CURRENT_TIME = re.compile(r"^Current date and time: [^\n]*$", re.MULTILINE)

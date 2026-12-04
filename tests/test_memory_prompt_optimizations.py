@@ -101,7 +101,12 @@ async def test_slow_graph_is_cancelled_and_router_still_generates_with_core(monk
         "test",
         Generator(),
         Generator(),
-        SimpleNamespace(search_=slow_search),
+        SimpleNamespace(
+            search_=slow_search,
+            driver=SimpleNamespace(
+                search_interface=SimpleNamespace(episode_fulltext_search=AsyncMock(return_value=[]))
+            ),
+        ),
         object(),
         HydrationService(None),
     )
