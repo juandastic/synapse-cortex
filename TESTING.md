@@ -43,6 +43,15 @@ El `AGENTS.md` de esta instalación remite a estas instrucciones y conserva su c
 
 Las pruebas de hidratación ejecutan el engine completo con un driver que retorna filas controladas. No verifican que Neo4j ejecute correctamente las consultas Cypher. El presupuesto actual cuenta el contenido de recuerdos; los títulos y separadores añaden caracteres al texto final.
 
+Para verificar el Cypher del recall episódico, levanta un Neo4j local desechable y ejecuta el test con el puerto que le asignó Docker.
+
+```bash
+docker run --rm -d --name cortex-recall-test -e NEO4J_AUTH=none -p 127.0.0.1::7687 neo4j:5-community
+TEST_EPISODE_RECALL_NEO4J_PORT="$(docker port cortex-recall-test 7687/tcp | cut -d: -f2)" \
+  .venv/bin/python -m pytest tests/test_episode_recall_neo4j.py -q
+docker stop cortex-recall-test
+```
+
 ## Escribir pruebas útiles
 
 - Usar el router real mediante ASGI cuando el contrato HTTP importe. No arrancar `app.main`, porque inicializa servicios reales.

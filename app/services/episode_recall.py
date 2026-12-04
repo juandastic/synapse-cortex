@@ -62,10 +62,11 @@ WHERE e.group_id = $user AND e.source = 'message'
         // Graphiti also links the new episode to relationships it invalidated.
         // A relationship already ended when originally reported is historical evidence.
         WHERE e.uuid IN r.episodes
-            AND (r.invalid_at IS NULL OR localdatetime({datetime:r.invalid_at}) >
-                localdatetime({datetime:coalesce(e.valid_at, e.created_at)}))
-            AND (r.expired_at IS NOT NULL OR
-                localdatetime({datetime:r.invalid_at}) <= localdatetime())
+            AND CASE WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
+                ELSE localdatetime({datetime:r.invalid_at}) >
+                    localdatetime({datetime:coalesce(e.valid_at, e.created_at)})
+                    AND localdatetime({datetime:r.invalid_at}) <= localdatetime()
+                END
     }
 // Later turns from legacy transcripts cannot be used as attributed evidence.
 WITH e, score
