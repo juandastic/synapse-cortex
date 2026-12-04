@@ -17,24 +17,27 @@ _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
 _MAX_LEGACY_CHARS = 3600
 # Lucene ranks before Cypher can exclude corrections and retired evidence.
-_CANDIDATE_SCAN_LIMIT = 64
+_CANDIDATE_SCAN_LIMIT = 100
 _EPISODE_CANDIDATES = 6
 _MAX_EXCERPTS = 2
 _PASSAGE_CHARS = 250
-_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
+_WORD = re.compile(r"[^\W_]+")
 _COMMON_WORDS = frozenset(
-    "al algo ayer aca acerca acuerdas ai alla anoche asi bastante bien como comente conmigo con contigo "
-    "conte cosas cual cuales cuando cuanto creo de del desde dije dijo donde dos el ella "
-    "ellas ellos en era es esa esas ese eso esta estamos estan estas este esto estos fue fui "
-    "gracias habla hablamos hable hace hacer hay haz hoy hola la las le les lo los mas me mi mis "
-    "luego mencione mucho muy ni no nos o opinas otra otro para paso pero platique poco por porque puede puedes pudo que queda "
-    "quien quiero recuerda recuerdas referia respecto sabe sabes se semana seria si sido sin sobre "
-    "son su sus tambien te tengo tenia tiene tienes toda todas todo todos tu tus un una uno usted "
-    "va vamos vez y ya yo about all also am an and are as at been but by can could did do does "
-    "discuss discussed for from go had has have hello how i if in is it just last like me mention mentioned more my no not of on or "
-    "our please recall remember said say share shared she so some talk talked than thanks that the their them then there these "
-    "they thing this those time to told tell too up us was we were what when where which who why yesterday tomorrow earlier previously "
-    "will with would you your".split()
+    "aca acerca acuerdas ai al algo alla anoche asi ayer bastante bien claro como comente "
+    "con conmigo contigo conte cosas creo cual cuales cuando cuanto cuentame dale dame de "
+    "del desde detalle detalles dije dijo donde dos el ella ellas ellos en era es esa esas "
+    "ese eso esta estamos estan estas este esto estos explicame fue fui genial gracias habla "
+    "hablamos hable hace hacer hay haz hola hoy la las le les listo lo los luego mas me mejor "
+    "mencione mi mis mucho muy ni no nos o ok okay opinas otra otro para paso perfecto pero "
+    "platique poco por porque puede puedes pudo que queda quien quiero recuerda recuerdas "
+    "referia respecto sabe sabes se semana seria si sido sigue sin sobre son su sus tambien "
+    "te tengo tenia tiene tienes toda todas todo todos tu tus un una uno usted va vale vamos "
+    "vez y ya yo about all also alright am an and are as at been but by can could did discuss "
+    "discussed do does earlier for from go had has have hello how i if in is it just last "
+    "like me mention mentioned more my no not of on or our perfect please previously recall "
+    "remember said say share shared she so some sure talk talked than thanks that the their "
+    "them then there these they thing this those time to told tell tomorrow too up us was "
+    "we were what when where which who why will with would yesterday you your".split()
 )
 
 # Check original correction episodes, including ones that never became graph edges.
@@ -56,8 +59,13 @@ WHERE e.group_id = $user AND e.source = 'message'
     AND NOT EXISTS {
         UNWIND coalesce(e.entity_edges, []) AS edge_id
         MATCH ()-[r:RELATES_TO {uuid: edge_id, group_id: $user}]->()
-        WHERE r.expired_at IS NOT NULL
-            OR (r.invalid_at IS NOT NULL AND localdatetime({datetime:r.invalid_at}) <= localdatetime())
+        // Graphiti also links the new episode to relationships it invalidated.
+        // A relationship already ended when originally reported is historical evidence.
+        WHERE e.uuid IN r.episodes
+            AND (r.invalid_at IS NULL OR localdatetime({datetime:r.invalid_at}) >
+                localdatetime({datetime:coalesce(e.valid_at, e.created_at)}))
+            AND (r.expired_at IS NOT NULL OR
+                localdatetime({datetime:r.invalid_at}) <= localdatetime())
     }
 // Later turns from legacy transcripts cannot be used as attributed evidence.
 WITH e, score
@@ -164,12 +172,12 @@ async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str)
     )
     lexical_terms = " OR ".join(sorted(variants))
     scope = fulltext_query("message", [user_id], driver)
-    correction_query = fulltext_query("correction", [user_id], driver)
+    text_scope = fulltext_query("text", [user_id], driver)
     async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):
         rows, _, _ = await driver.execute_query(
             _EPISODE_SEARCH,
             query=f"({scope}) AND source:message AND content:({lexical_terms})",
-            correction_query=f"({correction_query}) AND source:text AND source_description:correction",
+            correction_query=f"({text_scope}) AND source:text",
             user=user_id,
             scan_limit=_CANDIDATE_SCAN_LIMIT,
             limit=_EPISODE_CANDIDATES,

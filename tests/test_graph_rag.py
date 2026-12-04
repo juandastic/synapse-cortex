@@ -166,6 +166,36 @@ def test_short_followup_search_keeps_recent_context_and_excludes_system_and_imag
     assert "unrelated" not in query
 
 
+async def test_short_followup_keeps_graph_context_out_of_episode_search():
+    graph = SimpleNamespace(
+        driver=episode_driver(),
+        search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[])),
+    )
+    request = chat_request(
+        messages=[
+            ChatMessage(role="user", content="Familia en mi boda"),
+            ChatMessage(role="assistant", content="La conversación sobre tu familia"),
+            ChatMessage(role="user", content="Cuéntame más del vuelo"),
+        ]
+    )
+
+    await maybe_run_graph_rag(request, graph)
+
+    assert "boda" in graph.search_.await_args.args[0]
+    episode_query = graph.driver.execute_query.await_args.kwargs["query"]
+    assert "boda" not in episode_query
+    assert "familia" not in episode_query
+    assert "vuelo" in episode_query
+
+
+@pytest.mark.parametrize("query", ["Listo", "Ok", "Perfecto", "Sure", "Cuéntame más"])
+async def test_acknowledgment_does_not_search_past_episodes(query):
+    driver = episode_driver([saved_episode(user_turns=[f"{query}, voy a la boda."])])
+
+    assert await recall_episode_excerpts(driver, query, "owner") == []
+    driver.execute_query.assert_not_called()
+
+
 def test_long_history_cannot_disable_bm25_or_drown_out_current_user():
     question = "¿Recuerdas lo que te conté sobre mi familia en la boda?"
     messages = [
@@ -222,7 +252,7 @@ async def test_episode_recall_preserves_typed_turns_and_only_the_safe_legacy_pre
     assert params["user"] == "owner"
     assert params["routing_"] == "r"
     assert params["limit"] < params["scan_limit"]
-    assert "correction" in params["correction_query"]
+    assert "source:text" in params["correction_query"]
     assert params["max_turns"] * params["max_turn_chars"] <= 30_000
 
 
@@ -254,6 +284,7 @@ async def test_episode_recall_reranks_and_preserves_short_names_and_accents():
         ("¿Qué comenté de mi compañía?", "Cerré mi compañía.", "compañía"),
         ("Do you recall the wedding?", "I went to a wedding.", "wedding~1"),
         ("Did we talk about the wedding?", "I went to a wedding.", "wedding~1"),
+        ("¿Qué dije de mi ex novio?", "Vi a mi ex-novio.", "novio~1"),
     ],
 )
 async def test_episode_recall_searches_the_topic_and_original_spelling(

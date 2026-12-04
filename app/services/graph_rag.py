@@ -28,7 +28,7 @@ from graphiti_core.search.search_config_recipes import (
 
 from app.core.posthog import capture_span, new_trace_id, posthog_user_context
 from app.schemas.models import ChatCompletionRequest, ChatMessage
-from app.services.episode_recall import episode_query_terms, recall_episode_excerpts
+from app.services.episode_recall import recall_episode_excerpts
 from app.services.prompt_context import RAG_HEADER as _RAG_HEADER
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,7 @@ _QUERY_TAIL_MESSAGES = 3
 # Graphiti 0.30.x drops lexical queries at 128 terms, including user scope.
 _QUERY_WORD_LIMIT = 96
 _QUERY_CHAR_LIMIT = 1600
+_GRAPH_FOLLOW_UP_WORD_LIMIT = 8
 _PRIOR_USER_QUERY_WORD_LIMIT = 30
 _ASSISTANT_QUERY_WORD_LIMIT = 20
 RAG_TIMEOUT_SECONDS = 3.0
@@ -91,8 +92,8 @@ def _extract_text(message: ChatMessage) -> str:
     return " ".join(part.text for part in message.content if hasattr(part, "text"))
 
 
-def build_search_query(messages: list[ChatMessage]) -> str:
-    """Spend the hybrid search budget on the newest user text first."""
+def build_search_query(messages: list[ChatMessage], *, include_recent_context: bool = True) -> str:
+    """Spend the search budget on the newest user text first."""
     tail: list[tuple[str, list[str]]] = []
     for msg in reversed(messages):
         if msg.role == "system":
@@ -112,7 +113,7 @@ def build_search_query(messages: list[ChatMessage]) -> str:
         query = latest[:half_budget] + latest[-half_budget:]
     else:
         query = latest.copy()
-    if not episode_query_terms(" ".join(query)):
+    if include_recent_context and len(latest) < _GRAPH_FOLLOW_UP_WORD_LIMIT:
         if len(user_turns) > 1:
             query.extend(
                 user_turns[1][: min(_PRIOR_USER_QUERY_WORD_LIMIT, _QUERY_WORD_LIMIT - len(query))]
@@ -244,14 +245,15 @@ async def retrieve_graph_rag_context(
     """
     start_total = time.monotonic()
 
-    query = build_search_query(messages)
+    episode_query = build_search_query(messages, include_recent_context=False)
+    graph_query = build_search_query(messages) if search_graph else ""
 
     start_search = time.monotonic()
     with posthog_user_context(user_id, posthog_trace_id):
-        if query:
+        if episode_query or graph_query:
             results, excerpts = await asyncio.gather(
-                _search_graph(graphiti, query, user_id, search_graph),
-                recall_episode_excerpts(graphiti.driver, query, user_id),
+                _search_graph(graphiti, graph_query, user_id, search_graph),
+                recall_episode_excerpts(graphiti.driver, episode_query, user_id),
                 return_exceptions=True,
             )
             if isinstance(excerpts, TimeoutError):
@@ -316,29 +318,34 @@ async def retrieve_graph_rag_context(
         logger.debug("GraphRAG nodes: %s", [(n.uuid, n.name) for n in new_nodes])
 
     # PostHog LLM Analytics — uses same trace_id as the chat completion
-    capture_span(
-        user_id,
-        posthog_trace_id or new_trace_id(),
-        name="graphiti.search",
-        input_data=[{"role": "user", "content": query[:2000]}],
-        output_data=[
-            {
-                "role": "assistant",
-                "content": graph_context[:3000]
-                or ("(conversation excerpts found)" if excerpts else "(no relevant context found)"),
-            }
-        ],
-        duration_ms=total_ms,
-        properties={
-            "pipeline": "graph_rag",
-            "raw_edges": len(results.edges),
-            "raw_nodes": len(results.nodes),
-            "deduped_edges": deduped_edges,
-            "deduped_nodes": deduped_nodes,
-            "injected_edges": len(new_edges),
-            "injected_nodes": len(new_nodes),
-        },
-    )
+    if graph_query or excerpts:
+        capture_span(
+            user_id,
+            posthog_trace_id or new_trace_id(),
+            name="graphiti.search",
+            input_data=[{"role": "user", "content": (graph_query or episode_query)[:2000]}],
+            output_data=[
+                {
+                    "role": "assistant",
+                    "content": graph_context[:3000]
+                    or (
+                        "(conversation excerpts found)"
+                        if excerpts
+                        else "(no relevant context found)"
+                    ),
+                }
+            ],
+            duration_ms=total_ms,
+            properties={
+                "pipeline": "graph_rag",
+                "raw_edges": len(results.edges),
+                "raw_nodes": len(results.nodes),
+                "deduped_edges": deduped_edges,
+                "deduped_nodes": deduped_nodes,
+                "injected_edges": len(new_edges),
+                "injected_nodes": len(new_nodes),
+            },
+        )
 
     return GraphRagResult(
         context_block=context_block,
@@ -350,7 +357,7 @@ async def retrieve_graph_rag_context(
         injected_nodes_count=len(new_nodes),
         search_duration_ms=round(search_ms, 2),
         total_duration_ms=round(total_ms, 2),
-        query_chars=len(query),
+        query_chars=len(graph_query or episode_query),
     )
 
 
