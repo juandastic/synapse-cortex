@@ -1,85 +1,187 @@
-"""Retrieve bounded quotes from original conversations using Graphiti's episode index."""
+"""Read bounded, attributed conversation excerpts from the existing Neo4j episode index."""
 
 import asyncio
 import json
 import logging
 import re
-from textwrap import shorten
+import unicodedata
 
 from graphiti_core.driver.driver import GraphDriver
-from graphiti_core.nodes import EpisodeType
-from graphiti_core.search.search_filters import SearchFilters
-from graphiti_core.search.search_utils import episode_fulltext_search
+from graphiti_core.helpers import lucene_sanitize
+from graphiti_core.search.search_utils import fulltext_query
 
 logger = logging.getLogger(__name__)
 
 EPISODE_SEARCH_TIMEOUT_SECONDS = 1.0
+_MAX_USER_TURNS = 24
+_MAX_TURN_CHARS = 1200
+_MAX_LEGACY_CHARS = 3600
+_CANDIDATE_SCAN_LIMIT = 18
 _EPISODE_CANDIDATES = 6
 _MAX_EXCERPTS = 2
 _PASSAGE_CHARS = 250
-_MESSAGE_BOUNDARY = re.compile(r"(?:\A|\n\n)(User|Assistant): ")
-_PARAGRAPH_BOUNDARY = re.compile(r"\n\s*\n|(?<=[.!?])\s+")
-_WORD = re.compile(r"[^\W\d_]{4,}")
+_WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
 _COMMON_WORDS = frozenset(
-    "como cómo cuando cuándo donde dónde esto esta este eso esas esos hace habló "
-    "para pero porque poco puede puedes quiero sobre tienes todo todos what when "
-    "where which with from could would should about this that these those tell "
-    "hola hello gracias thanks recuerdas remember".split()
+    "al algo ayer aca ai alla anoche acerca asi bastante bien blank como conmigo con contigo "
+    "conte cosas cual cuales cuando cuanto creo de del desde dije dijo donde dos el ella "
+    "ellas ellos en era es esa esas ese eso esta estamos estan estas este esto estos fue fui "
+    "gracias habla hablamos hable hace hacer hay haz hoy hola la las le les lo los mas me mi mis "
+    "mucho muy ni no nos o otra otro para paso pero poco por porque puede puedes pudo que queda "
+    "quien quiero recuerda recuerdas referia respecto sabe sabes se semana seria si sido sin sobre "
+    "son su sus tambien te tengo tenia tiene tienes toda todas todo todos tu tus un una uno usted "
+    "va vamos vez y ya yo about all also am an and are as at been but by can could did do does "
+    "for from go had has have hello how i if in is it just last like me more my no not of on or "
+    "our please remember said say she so some than thanks that the their them then there these "
+    "they thing this those time to told tell too up us was we were what when where which who why yesterday tomorrow earlier previously "
+    "will with would you your".split()
 )
 
+# Check original correction episodes, including ones that never became graph edges.
+# The cutoff deliberately excludes older verbatim evidence for this user: old
+# message bodies cannot tell us which sentences a later correction superseded.
+_EPISODE_SEARCH = """
+CALL {
+    CALL db.index.fulltext.queryNodes('episode_content', $correction_query)
+    YIELD node AS correction
+    WHERE correction.group_id = $user AND correction.source = 'text'
+        AND correction.name IN ['user_memory_correction', 'notion_correction']
+    RETURN max(localdatetime({datetime:correction.created_at})) AS correction_cutoff
+}
+CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
+YIELD node AS e, score
+WHERE e.group_id = $user AND e.source = 'message'
+    AND (correction_cutoff IS NULL OR localdatetime({datetime:e.created_at}) > correction_cutoff)
+    AND NOT EXISTS {
+        UNWIND coalesce(e.entity_edges, []) AS edge_id
+        MATCH ()-[r:RELATES_TO {uuid: edge_id, group_id: $user}]->()
+        WHERE r.expired_at IS NOT NULL
+            OR (r.invalid_at IS NOT NULL AND localdatetime({datetime:r.invalid_at}) <= localdatetime())
+    }
+WITH e, score ORDER BY score DESC, e.created_at DESC, e.uuid LIMIT $limit
+RETURN e.group_id AS owner, toString(e.valid_at) AS date,
+    [message IN e.recall_user_turns[..$max_turns] | left(message, $max_turn_chars)] AS user_turns,
+    CASE WHEN e.recall_user_turns IS NULL
+        THEN left(e.content, $legacy_chars) END AS legacy_content
+ORDER BY score DESC, e.created_at DESC, e.uuid
+"""
 
-def _terms(text: str) -> set[str]:
-    return set(_WORD.findall(text.casefold())) - _COMMON_WORDS
+
+def _word(value: str) -> str:
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKD", value.casefold())
+        if not unicodedata.combining(char)
+    )
 
 
-def _best_user_excerpt(content: str, query_terms: set[str]) -> str:
-    parts = _MESSAGE_BOUNDARY.split(content)
-    candidates: list[tuple[str, set[str]]] = []
-    for speaker, message in zip(parts[1::2], parts[2::2], strict=True):
-        if speaker != "User":
-            continue
-        # Score only the text that can fit in the quote, not the entire turn.
-        for passage in _PARAGRAPH_BOUNDARY.split(message):
-            excerpt = shorten(passage, width=_PASSAGE_CHARS, placeholder="…")
-            matches = _terms(excerpt) & query_terms
-            if matches:
-                candidates.append((excerpt, matches))
-    if not candidates:
-        return ""
+def _term(value: str) -> str:
+    word = _word(value)
+    return word if len(word) >= 2 and word not in _COMMON_WORDS else ""
 
-    first = max(range(len(candidates)), key=lambda index: len(candidates[index][1]))
-    missing = query_terms - candidates[first][1]
-    second = max(range(len(candidates)), key=lambda index: len(candidates[index][1] & missing))
-    if candidates[second][1] & missing:
-        return " […] ".join(candidates[index][0] for index in sorted((first, second)))
-    return candidates[first][0]
+
+def episode_query_terms(text: str) -> set[str]:
+    return {word for raw in _WORD.findall(text) if (word := _term(raw))}
+
+
+def bounded_user_turns(messages: list[str]) -> list[str]:
+    """Preserve typed user turns with a bounded size and sample both ends of long sessions."""
+    if len(messages) > _MAX_USER_TURNS:
+        messages = messages[:8] + messages[-16:]
+    turns = []
+    for text in messages:
+        text = text.strip()
+        if len(text) > _MAX_TURN_CHARS:
+            half = (_MAX_TURN_CHARS - 5) // 2
+            text = text[:half].rsplit(" ", 1)[0] + " […] " + text[-half:].split(" ", 1)[-1]
+        if text:
+            turns.append(text)
+    return turns
+
+
+def _legacy_first_user_turn(content: str) -> list[str]:
+    # The first prefix is authored by Cortex. Later prefixes could be literal
+    # dialogue produced by an assistant, so they cannot safely establish authorship.
+    if not content.startswith("User: "):
+        return []
+    first_turn, _, _ = content[len("User: ") :].partition("\n\nAssistant: ")
+    return [first_turn]
+
+
+def _best_passage(turns: list[str], terms: set[str]) -> tuple[str, set[str]]:
+    passages: list[tuple[str, set[str]]] = []
+    for turn in turns:
+        previous_start = -_PASSAGE_CHARS
+        for match in _WORD.finditer(turn):
+            if _term(match.group()) not in terms:
+                continue
+            left = max(0, match.start() - (_PASSAGE_CHARS // 3))
+            if left < previous_start + _PASSAGE_CHARS // 3:
+                continue
+            previous_start = left
+            right = min(len(turn), left + _PASSAGE_CHARS - 2)
+            excerpt = turn[left:right]
+            if left:
+                excerpt = "…" + excerpt.split(" ", 1)[-1]
+            if right < len(turn):
+                excerpt = excerpt.rsplit(" ", 1)[0] + "…"
+            covered = episode_query_terms(excerpt) & terms
+            if covered:
+                passages.append((excerpt.strip(), covered))
+    if not passages:
+        return "", set()
+
+    first = max(range(len(passages)), key=lambda index: len(passages[index][1]))
+    excerpt, covered = passages[first]
+    missing = terms - covered
+    second = max(range(len(passages)), key=lambda index: len(passages[index][1] & missing))
+    if passages[second][1] & missing:
+        return (
+            " […] ".join(passages[index][0] for index in sorted((first, second))),
+            covered | passages[second][1],
+        )
+    return excerpt, covered
 
 
 async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str) -> list[str]:
-    terms = _terms(query)
+    terms = episode_query_terms(query)
     if not terms:
         return []
-    try:
-        async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):
-            episodes = await episode_fulltext_search(
-                driver, query, SearchFilters(), group_ids=[user_id], limit=_EPISODE_CANDIDATES
-            )
-    except TimeoutError:
-        return []
-    except Exception:
-        logger.warning("Episode recall failed; continuing with graph memory", exc_info=True)
-        return []
+    # A one-edit Lucene match lets the index surface accent variants. The local
+    # reranker still requires normalized exact terms in the user's own text.
+    lexical_terms = " OR ".join(
+        lucene_sanitize(word) + ("~1" if word.isalpha() and len(word) >= 4 else "")
+        for word in sorted(terms)
+    )
+    scope = fulltext_query("message", [user_id], driver)
+    correction_query = fulltext_query("correction", [user_id], driver)
+    async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):
+        rows, _, _ = await driver.execute_query(
+            _EPISODE_SEARCH,
+            query=f"({scope}) AND source:message AND content:({lexical_terms})",
+            correction_query=f"({correction_query}) AND source:text AND source_description:correction",
+            user=user_id,
+            scan_limit=_CANDIDATE_SCAN_LIMIT,
+            limit=_EPISODE_CANDIDATES,
+            max_turns=_MAX_USER_TURNS,
+            max_turn_chars=_MAX_TURN_CHARS,
+            legacy_chars=_MAX_LEGACY_CHARS,
+            routing_="r",
+        )
 
-    excerpts = {}
-    for episode in episodes:
-        if episode.group_id != user_id or episode.source != EpisodeType.message:
+    minimum_matches = min(2, len(terms))
+    ranked = {}
+    for row in rows:
+        if row["owner"] != user_id:
             continue
-        excerpt = _best_user_excerpt(episode.content, terms)
-        if excerpt:
-            date = episode.valid_at.strftime("%Y-%m-%d") if episode.valid_at else "unknown date"
-            excerpts.setdefault(
-                excerpt, f"- [Conversation {date}] {json.dumps(excerpt, ensure_ascii=False)}"
-            )
-        if len(excerpts) >= _MAX_EXCERPTS:
-            break
-    return list(excerpts.values())
+        turns = row["user_turns"]
+        if turns is None:
+            turns = _legacy_first_user_turn(row["legacy_content"] or "")
+        excerpt, covered = _best_passage(turns, terms)
+        if len(covered) >= minimum_matches:
+            date = (row["date"] or "unknown date")[:10]
+            ranked.setdefault(excerpt, (len(covered), date))
+    best = sorted(ranked.items(), key=lambda item: item[1], reverse=True)[:_MAX_EXCERPTS]
+    return [
+        f"- [Conversation {date}] {json.dumps(excerpt, ensure_ascii=False)}"
+        for excerpt, (_, date) in best
+    ]
