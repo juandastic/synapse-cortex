@@ -16,22 +16,23 @@ EPISODE_SEARCH_TIMEOUT_SECONDS = 1.0
 _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
 _MAX_LEGACY_CHARS = 3600
-_CANDIDATE_SCAN_LIMIT = 18
+# Lucene ranks before Cypher can exclude corrections and retired evidence.
+_CANDIDATE_SCAN_LIMIT = 64
 _EPISODE_CANDIDATES = 6
 _MAX_EXCERPTS = 2
 _PASSAGE_CHARS = 250
 _WORD = re.compile(r"[^\W_]+(?:-[^\W_]+)*")
 _COMMON_WORDS = frozenset(
-    "al algo ayer aca ai alla anoche acerca asi bastante bien blank como conmigo con contigo "
+    "al algo ayer aca acerca acuerdas ai alla anoche asi bastante bien como comente conmigo con contigo "
     "conte cosas cual cuales cuando cuanto creo de del desde dije dijo donde dos el ella "
     "ellas ellos en era es esa esas ese eso esta estamos estan estas este esto estos fue fui "
     "gracias habla hablamos hable hace hacer hay haz hoy hola la las le les lo los mas me mi mis "
-    "mucho muy ni no nos o otra otro para paso pero poco por porque puede puedes pudo que queda "
+    "luego mencione mucho muy ni no nos o opinas otra otro para paso pero platique poco por porque puede puedes pudo que queda "
     "quien quiero recuerda recuerdas referia respecto sabe sabes se semana seria si sido sin sobre "
     "son su sus tambien te tengo tenia tiene tienes toda todas todo todos tu tus un una uno usted "
     "va vamos vez y ya yo about all also am an and are as at been but by can could did do does "
-    "for from go had has have hello how i if in is it just last like me more my no not of on or "
-    "our please remember said say she so some than thanks that the their them then there these "
+    "discuss discussed for from go had has have hello how i if in is it just last like me mention mentioned more my no not of on or "
+    "our please recall remember said say share shared she so some talk talked than thanks that the their them then there these "
     "they thing this those time to told tell too up us was we were what when where which who why yesterday tomorrow earlier previously "
     "will with would you your".split()
 )
@@ -50,19 +51,22 @@ CALL {
 CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
 YIELD node AS e, score
 WHERE e.group_id = $user AND e.source = 'message'
-    AND (correction_cutoff IS NULL OR localdatetime({datetime:e.created_at}) > correction_cutoff)
+    AND (correction_cutoff IS NULL OR
+        localdatetime({datetime:coalesce(e.valid_at, e.created_at)}) > correction_cutoff)
     AND NOT EXISTS {
         UNWIND coalesce(e.entity_edges, []) AS edge_id
         MATCH ()-[r:RELATES_TO {uuid: edge_id, group_id: $user}]->()
         WHERE r.expired_at IS NOT NULL
             OR (r.invalid_at IS NOT NULL AND localdatetime({datetime:r.invalid_at}) <= localdatetime())
     }
-WITH e, score ORDER BY score DESC, e.created_at DESC, e.uuid LIMIT $limit
+// Later turns from legacy transcripts cannot be used as attributed evidence.
+WITH e, score
+ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid LIMIT $limit
 RETURN e.group_id AS owner, toString(e.valid_at) AS date,
     [message IN e.recall_user_turns[..$max_turns] | left(message, $max_turn_chars)] AS user_turns,
     CASE WHEN e.recall_user_turns IS NULL
         THEN left(e.content, $legacy_chars) END AS legacy_content
-ORDER BY score DESC, e.created_at DESC, e.uuid
+ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid
 """
 
 
@@ -143,15 +147,22 @@ def _best_passage(turns: list[str], terms: set[str]) -> tuple[str, set[str]]:
 
 
 async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str) -> list[str]:
+    query = unicodedata.normalize("NFC", query)
     terms = episode_query_terms(query)
     if not terms:
         return []
-    # A one-edit Lucene match lets the index surface accent variants. The local
-    # reranker still requires normalized exact terms in the user's own text.
-    lexical_terms = " OR ".join(
-        lucene_sanitize(word) + ("~1" if word.isalpha() and len(word) >= 4 else "")
-        for word in sorted(terms)
+    # Lucene's analyzer preserves accents. Search the spelling as entered
+    # alongside folded variants, then require normalized matches in user text.
+    variants = {
+        lucene_sanitize(word) + ("~1" if word.isalpha() and len(word) >= 3 else "")
+        for word in terms
+    }
+    variants.update(
+        lucene_sanitize(raw.casefold())
+        for raw in _WORD.findall(query)
+        if (term := _term(raw)) and raw.casefold() != term
     )
+    lexical_terms = " OR ".join(sorted(variants))
     scope = fulltext_query("message", [user_id], driver)
     correction_query = fulltext_query("correction", [user_id], driver)
     async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):

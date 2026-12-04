@@ -247,6 +247,27 @@ async def test_episode_recall_reranks_and_preserves_short_names_and_accents():
     assert await recall_episode_excerpts(driver, "What did I say about my MRI?", "owner")
 
 
+@pytest.mark.parametrize(
+    ("query", "message", "indexed_spelling"),
+    [
+        ("¿Te acuerdas de mi tío?", "Visité a mi tío.", "tío"),
+        ("¿Qué comenté de mi compañía?", "Cerré mi compañía.", "compañía"),
+        ("Do you recall the wedding?", "I went to a wedding.", "wedding~1"),
+        ("Did we talk about the wedding?", "I went to a wedding.", "wedding~1"),
+    ],
+)
+async def test_episode_recall_searches_the_topic_and_original_spelling(
+    query, message, indexed_spelling
+):
+    driver = episode_driver([saved_episode(user_turns=[message])])
+
+    excerpts = await recall_episode_excerpts(driver, query, "owner")
+
+    assert len(excerpts) == 1
+    assert message in excerpts[0]
+    assert indexed_spelling in driver.execute_query.await_args.kwargs["query"]
+
+
 def test_query_character_budget_does_not_remove_question_after_long_tokens():
     question = "¿Qué pasó con Ana?"
     req = chat_request(
