@@ -1,0 +1,207 @@
+"""Read bounded, attributed conversation excerpts from the existing Neo4j episode index."""
+
+import asyncio
+import json
+import logging
+import re
+import unicodedata
+
+from graphiti_core.driver.driver import GraphDriver
+from graphiti_core.helpers import lucene_sanitize
+from graphiti_core.search.search_utils import fulltext_query
+
+logger = logging.getLogger(__name__)
+
+EPISODE_SEARCH_TIMEOUT_SECONDS = 1.0
+_MAX_USER_TURNS = 24
+_MAX_TURN_CHARS = 1200
+_MAX_LEGACY_CHARS = 3600
+# Lucene ranks before Cypher can exclude corrections and retired evidence.
+_CANDIDATE_SCAN_LIMIT = 100
+_EPISODE_CANDIDATES = 6
+_MAX_EXCERPTS = 2
+_PASSAGE_CHARS = 250
+_WORD = re.compile(r"[^\W_]+")
+_COMMON_WORDS = frozenset(
+    "aca acerca acuerdas ai al algo alla anoche asi ayer bastante bien claro como comente "
+    "con conmigo contigo conte cosas creo cual cuales cuando cuanto cuentame dale dame de "
+    "del desde detalle detalles dije dijo donde dos el ella ellas ellos en era es esa esas "
+    "ese eso esta estamos estan estas este esto estos explicame fue fui genial gracias habla "
+    "hablamos hable hace hacer hay haz hola hoy la las le les listo lo los luego mas me mejor "
+    "mencione mi mis mucho muy ni no nos o ok okay opinas otra otro para paso perfecto pero "
+    "platique poco por porque puede puedes pudo que queda quien quiero recuerda recuerdas "
+    "referia respecto sabe sabes se semana seria si sido sigue sin sobre son su sus tambien "
+    "te tengo tenia tiene tienes toda todas todo todos tu tus un una uno usted va vale vamos "
+    "vez y ya yo about all also alright am an and are as at been but by can could did discuss "
+    "discussed do does earlier for from go had has have hello how i if in is it just last "
+    "like me mention mentioned more my no not of on or our perfect please previously recall "
+    "remember said say share shared she so some sure talk talked than thanks that the their "
+    "them then there these they thing this those time to told tell tomorrow too up us was "
+    "we were what when where which who why will with would yesterday you your".split()
+)
+
+# Check original correction episodes, including ones that never became graph edges.
+# The cutoff deliberately excludes older verbatim evidence for this user: old
+# message bodies cannot tell us which sentences a later correction superseded.
+_EPISODE_SEARCH = """
+CALL {
+    CALL db.index.fulltext.queryNodes('episode_content', $correction_query)
+    YIELD node AS correction
+    WHERE correction.group_id = $user AND correction.source = 'text'
+        AND correction.name IN ['user_memory_correction', 'notion_correction']
+    RETURN max(localdatetime({datetime:correction.created_at})) AS correction_cutoff
+}
+CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
+YIELD node AS e, score
+WHERE e.group_id = $user AND e.source = 'message'
+    AND (correction_cutoff IS NULL OR
+        localdatetime({datetime:coalesce(e.valid_at, e.created_at)}) > correction_cutoff)
+    AND NOT EXISTS {
+        UNWIND coalesce(e.entity_edges, []) AS edge_id
+        MATCH ()-[r:RELATES_TO {uuid: edge_id, group_id: $user}]->()
+        // Graphiti also links the new episode to relationships it invalidated.
+        // A relationship already ended when originally reported is historical evidence.
+        WHERE e.uuid IN r.episodes
+            AND CASE WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
+                ELSE localdatetime({datetime:r.invalid_at}) >
+                    localdatetime({datetime:coalesce(e.valid_at, e.created_at)})
+                    AND localdatetime({datetime:r.invalid_at}) <= localdatetime()
+                END
+    }
+// Later turns from legacy transcripts cannot be used as attributed evidence.
+WITH e, score
+ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid LIMIT $limit
+RETURN e.group_id AS owner, toString(e.valid_at) AS date,
+    [message IN e.recall_user_turns[..$max_turns] | left(message, $max_turn_chars)] AS user_turns,
+    CASE WHEN e.recall_user_turns IS NULL
+        THEN left(e.content, $legacy_chars) END AS legacy_content
+ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid
+"""
+
+
+def _word(value: str) -> str:
+    return "".join(
+        char
+        for char in unicodedata.normalize("NFKD", value.casefold())
+        if not unicodedata.combining(char)
+    )
+
+
+def _term(value: str) -> str:
+    word = _word(value)
+    return word if len(word) >= 2 and word not in _COMMON_WORDS else ""
+
+
+def episode_query_terms(text: str) -> set[str]:
+    return {word for raw in _WORD.findall(text) if (word := _term(raw))}
+
+
+def bounded_user_turns(messages: list[str]) -> list[str]:
+    """Preserve typed user turns with a bounded size and sample both ends of long sessions."""
+    if len(messages) > _MAX_USER_TURNS:
+        messages = messages[:8] + messages[-16:]
+    turns = []
+    for text in messages:
+        text = text.strip()
+        if len(text) > _MAX_TURN_CHARS:
+            half = (_MAX_TURN_CHARS - 5) // 2
+            text = text[:half].rsplit(" ", 1)[0] + " […] " + text[-half:].split(" ", 1)[-1]
+        if text:
+            turns.append(text)
+    return turns
+
+
+def _legacy_first_user_turn(content: str) -> list[str]:
+    # The first prefix is authored by Cortex. Later prefixes could be literal
+    # dialogue produced by an assistant, so they cannot safely establish authorship.
+    if not content.startswith("User: "):
+        return []
+    first_turn, _, _ = content[len("User: ") :].partition("\n\nAssistant: ")
+    return [first_turn]
+
+
+def _best_passage(turns: list[str], terms: set[str]) -> tuple[str, set[str]]:
+    passages: list[tuple[str, set[str]]] = []
+    for turn in turns:
+        previous_start = -_PASSAGE_CHARS
+        for match in _WORD.finditer(turn):
+            if _term(match.group()) not in terms:
+                continue
+            left = max(0, match.start() - (_PASSAGE_CHARS // 3))
+            if left < previous_start + _PASSAGE_CHARS // 3:
+                continue
+            previous_start = left
+            right = min(len(turn), left + _PASSAGE_CHARS - 2)
+            excerpt = turn[left:right]
+            if left:
+                excerpt = "…" + excerpt.split(" ", 1)[-1]
+            if right < len(turn):
+                excerpt = excerpt.rsplit(" ", 1)[0] + "…"
+            covered = episode_query_terms(excerpt) & terms
+            if covered:
+                passages.append((excerpt.strip(), covered))
+    if not passages:
+        return "", set()
+
+    first = max(range(len(passages)), key=lambda index: len(passages[index][1]))
+    excerpt, covered = passages[first]
+    missing = terms - covered
+    second = max(range(len(passages)), key=lambda index: len(passages[index][1] & missing))
+    if passages[second][1] & missing:
+        return (
+            " […] ".join(passages[index][0] for index in sorted((first, second))),
+            covered | passages[second][1],
+        )
+    return excerpt, covered
+
+
+async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str) -> list[str]:
+    query = unicodedata.normalize("NFC", query)
+    terms = episode_query_terms(query)
+    if not terms:
+        return []
+    # Lucene's analyzer preserves accents. Search the spelling as entered
+    # alongside folded variants, then require normalized matches in user text.
+    variants = {
+        lucene_sanitize(word) + ("~1" if word.isalpha() and len(word) >= 3 else "")
+        for word in terms
+    }
+    variants.update(
+        lucene_sanitize(raw.casefold())
+        for raw in _WORD.findall(query)
+        if (term := _term(raw)) and raw.casefold() != term
+    )
+    lexical_terms = " OR ".join(sorted(variants))
+    scope = fulltext_query("message", [user_id], driver)
+    text_scope = fulltext_query("text", [user_id], driver)
+    async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):
+        rows, _, _ = await driver.execute_query(
+            _EPISODE_SEARCH,
+            query=f"({scope}) AND source:message AND content:({lexical_terms})",
+            correction_query=f"({text_scope}) AND source:text",
+            user=user_id,
+            scan_limit=_CANDIDATE_SCAN_LIMIT,
+            limit=_EPISODE_CANDIDATES,
+            max_turns=_MAX_USER_TURNS,
+            max_turn_chars=_MAX_TURN_CHARS,
+            legacy_chars=_MAX_LEGACY_CHARS,
+            routing_="r",
+        )
+
+    minimum_matches = min(2, len(terms))
+    ranked = {}
+    for row in rows:
+        if row["owner"] != user_id:
+            continue
+        turns = row["user_turns"]
+        if turns is None:
+            turns = _legacy_first_user_turn(row["legacy_content"] or "")
+        excerpt, covered = _best_passage(turns, terms)
+        if len(covered) >= minimum_matches:
+            date = (row["date"] or "unknown date")[:10]
+            ranked.setdefault(excerpt, (len(covered), date))
+    best = sorted(ranked.items(), key=lambda item: item[1], reverse=True)[:_MAX_EXCERPTS]
+    return [
+        f"- [Conversation {date}] {json.dumps(excerpt, ensure_ascii=False)}"
+        for excerpt, (_, date) in best
+    ]

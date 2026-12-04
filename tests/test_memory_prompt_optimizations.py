@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
+from graphiti_core.driver.driver import GraphProvider
 
 from app.api.routes import _compilation_cache, _prepare_chat_cache, chat_completions
 from app.core.config import Settings
@@ -101,7 +102,14 @@ async def test_slow_graph_is_cancelled_and_router_still_generates_with_core(monk
         "test",
         Generator(),
         Generator(),
-        SimpleNamespace(search_=slow_search),
+        SimpleNamespace(
+            search_=slow_search,
+            driver=SimpleNamespace(
+                provider=GraphProvider.NEO4J,
+                fulltext_syntax="",
+                execute_query=AsyncMock(return_value=([], None, None)),
+            ),
+        ),
         object(),
         HydrationService(None),
     )

@@ -251,7 +251,7 @@ async def test_ingest_notifies_after_summary_and_before_completed_job():
     async def store_summary(*args):
         events.append("summary")
 
-    service._store_episode_summary = store_summary
+    service._store_episode_evidence = store_summary
     create_job(request.jobId, request.userId, request.sessionId)
     try:
         await service._process_background(request.jobId, request)

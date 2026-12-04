@@ -66,14 +66,23 @@ async def test_episode_preserves_user_details_and_limits_assistant_noise(ingest_
         )
     )
     service = IngestionService(graph, "test-model")
-    service._summarize_episode = AsyncMock()
+    service._summarize_episode = AsyncMock(return_value=None)
+    service._store_episode_evidence = AsyncMock()
     create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
     await service._process_background(ingest_request.jobId, ingest_request)
     args = graph.add_episode.await_args.kwargs
     assert args["group_id"] == "owner"
+    guidance = args["custom_extraction_instructions"]
+    assert "events the User describes" in guidance
+    assert "Do not turn suggestions or interpretations by Assistant into facts" in guidance
+    assert "only if the user explicitly supplied it" in guidance
+    assert "Returning no relations is valid" in guidance
     assert long_user in args["episode_body"]
     assert "verbose " * 100 not in args["episode_body"]
     assert args["episode_body"].endswith("...")
+    service._store_episode_evidence.assert_awaited_once_with(
+        "episode", "owner", None, [long_user.strip()]
+    )
     job = get_job(ingest_request.jobId)
     assert job.status == "completed"
     assert job.nodes_extracted == 1
@@ -113,7 +122,11 @@ async def test_summary_timeout_still_enqueues_and_completes_committed_ingestion(
         await asyncio.Event().wait()
 
     service._summarize_episode = stalled_summary
+    service._store_episode_evidence = AsyncMock()
     create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
     await service._process_background(ingest_request.jobId, ingest_request)
     assert get_job(ingest_request.jobId).status == "completed"
+    service._store_episode_evidence.assert_awaited_once_with(
+        "episode", "owner", None, ["I live in Bogota"]
+    )
     changed.assert_awaited_once_with("owner")

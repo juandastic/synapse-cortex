@@ -31,6 +31,7 @@ from app.schemas.models import (
     IngestMessage,
     IngestRequest,
 )
+from app.services.episode_recall import bounded_user_turns
 from app.services.job_store import complete_job, create_job, fail_job, get_job
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,18 @@ MIN_TOTAL_CHARS = 5
 # User messages carry the signal (personal details, decisions, experiences);
 # assistant responses are verbose and add noise to entity extraction.
 ASSISTANT_TRUNCATE_LIMIT = 300
+
+EPISODE_EXTRACTION_INSTRUCTIONS = (
+    "Treat concrete events the User describes, such as a wedding or a trip, as entities that "
+    "can connect the User to the experience. Preserve what the User said, decided, or felt "
+    "about the event, including details that do not name a person or place, when supported "
+    "by the episode. Attribute perceptions, emotions, and uncertainty to the speaker. "
+    "Do not turn suggestions or interpretations by Assistant into facts about the User. "
+    "In fact text, preserve the speaker's temporal wording for past events. Use an exact "
+    "event date in the fact only if the user explicitly supplied it. Populate validity "
+    "timestamps for current or ongoing facts as prescribed by the graph timestamp rules. "
+    "Returning no relations is valid when the episode provides no evidence."
+)
 
 SUMMARY_PROMPT = (
     "Summarize this conversation in 2-3 sentences in the same language as the conversation. "
@@ -131,6 +144,7 @@ class IngestionService:
                         source=EpisodeType.message,
                         source_description="Chat conversation from Synapse AI Chat application",
                         group_id=request.userId,
+                        custom_extraction_instructions=EPISODE_EXTRACTION_INSTRUCTIONS,
                         reference_time=datetime.fromtimestamp(
                             request.metadata.sessionEndedAt / 1000
                         ),
@@ -173,9 +187,8 @@ class IngestionService:
                     duration_ms=elapsed_ms,
                 )
 
-                # Summarize the episode and store on the Neo4j node.
-                # Finalize evidence before publishing completion or queuing compilation.
                 if result.episode:
+                    summary = None
                     try:
                         with posthog_user_context(
                             request.userId, posthog_trace_id, request.sessionId
@@ -184,16 +197,26 @@ class IngestionService:
                                 self._summarize_episode(episode_content),
                                 timeout=SUMMARY_TIMEOUT_SECONDS,
                             )
-                        if summary:
-                            await asyncio.wait_for(
-                                self._store_episode_summary(result.episode.uuid, summary),
-                                timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
-                            )
-                            logger.info(f"Stored episode summary ({len(summary)} chars)")
                     except Exception:
                         logger.warning(
                             "Optional episode summary failed; graph ingestion committed",
                             exc_info=True,
+                        )
+                    try:
+                        await asyncio.wait_for(
+                            self._store_episode_evidence(
+                                result.episode.uuid,
+                                request.userId,
+                                summary,
+                                bounded_user_turns(
+                                    [msg.content for msg in request.messages if msg.role == "user"]
+                                ),
+                            ),
+                            timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Optional episode evidence could not be saved", exc_info=True
                         )
 
                 if self.hydration_changed is not None:
@@ -270,17 +293,21 @@ class IngestionService:
             logger.warning(f"Episode summarization failed: {e}")
             return None
 
-    async def _store_episode_summary(self, episode_uuid: str, summary: str) -> None:
-        """Write the summary as a custom property on the Episodic node in Neo4j."""
-        try:
-            async with self.graphiti.driver.session() as session:
-                await session.run(
-                    "MATCH (e:Episodic {uuid: $uuid}) SET e.summary = $summary",
-                    uuid=episode_uuid,
-                    summary=summary,
-                )
-        except Exception as e:
-            logger.warning(f"Failed to store episode summary: {e}")
+    async def _store_episode_evidence(
+        self, episode_uuid: str, user_id: str, summary: str | None, user_turns: list[str]
+    ) -> None:
+        async with self.graphiti.driver.session() as session:
+            await session.run(
+                """
+                MATCH (e:Episodic {uuid: $uuid, group_id: $user_id})
+                SET e.summary = coalesce($summary, e.summary),
+                    e.recall_user_turns = $user_turns
+                """,
+                uuid=episode_uuid,
+                user_id=user_id,
+                summary=summary,
+                user_turns=user_turns,
+            )
 
     def _should_ingest(self, messages: list[IngestMessage]) -> bool:
         """Check if the session meets minimum requirements for ingestion."""
