@@ -60,6 +60,7 @@ from app.schemas.models import (
     NotionExportResult,
     NotionExportStatusResponse,
 )
+from app.services.cache_manager import IMPLICIT_CACHE_ONLY_MODELS
 from app.services.graph_rag import (
     maybe_run_graph_rag,
     rag_outcome_to_span_attrs,
@@ -115,7 +116,7 @@ async def _prepare_chat_cache(request, manager, hydration):
     """Only a chat targeting the configured legacy Gemini model needs an explicit cache."""
     if (
         request.provider != "vertex"
-        or request.model == "gemini-4-argon"
+        or request.model in IMPLICIT_CACHE_ONLY_MODELS
         or request.model != getattr(manager, "model_name", None)
         or request.cache_name
         or not request.user_id
@@ -515,7 +516,7 @@ async def chat_completions(
     # generation uses cached_content; otherwise the compilation is inlined.
     # Stale caches trigger a transparent fallback in the generation service.
     cache_skip_reason = "provider_openrouter" if request.provider == "openrouter" else ""
-    if request.provider == "vertex" and request.model == "gemini-4-argon":
+    if request.provider == "vertex" and request.model in IMPLICIT_CACHE_ONLY_MODELS:
         # A client may still forward a cache created before the Gemini upgrade.
         # Keep compilation inline instead of sending an incompatible cache ID.
         request.cache_name = None

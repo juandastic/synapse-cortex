@@ -23,6 +23,7 @@ from app.core.observability import (
     mark_span_success,
     set_span_attributes,
 )
+from app.services.cache_manager import IMPLICIT_CACHE_ONLY_MODELS
 from app.services.hydration_result import GraphStats, HydrationResult
 from app.services.hydration_v2 import HydrationV2Engine
 
@@ -144,7 +145,7 @@ class HydrationService:
             published.provider_cache_name
             if request.provider == "vertex"
             and request.model == published.provider_cache_model
-            and request.model != "gemini-4-argon"
+            and request.model not in IMPLICIT_CACHE_ONLY_MODELS
             else None
         )
         return True

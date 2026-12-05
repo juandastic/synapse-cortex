@@ -75,15 +75,16 @@ async def test_chat_timeout_keeps_client_memory_without_building_v2_or_creating_
     service.build_user_knowledge.assert_not_awaited()
 
 
-async def test_argon_refresh_never_uses_the_prepared_explicit_cache():
+@pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-4-hydrogen"])
+async def test_implicit_cache_models_ignore_explicit_cache_during_refresh(model):
     new = publication()
     new.provider_cache_name = "cachedContents/prepared"
-    new.provider_cache_model = "gemini-3.1-pro-preview"
+    new.provider_cache_model = model
     service = HydrationService(None)
     service.persisted = SimpleNamespace(
         store=SimpleNamespace(chat_read=AsyncMock(return_value=("updated", new)))
     )
-    req = request(model="gemini-4-argon")
+    req = request(model=model)
     assert await service.refresh_chat_compilation(req)
     assert req.compilation == "Published memory"
     assert req.cache_name is None

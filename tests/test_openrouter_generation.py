@@ -352,7 +352,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         from app.api.routes import chat_completions
         from app.services.graph_rag import GraphRagOutcome
 
-        for model in ("gemini-3.1-pro-preview", "gemini-4-argon"):
+        for model in ("gemini-3.1-pro-preview", "gemini-4-argon", "gemini-4-hydrogen"):
             with self.subTest(model=model):
                 req = ChatCompletionRequest(
                     model=model,
@@ -390,7 +390,11 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
                 kwargs = models.generate_content_stream.await_args.kwargs
                 self.assertEqual(kwargs["model"], model)
                 config = kwargs["config"]
-                if model == "gemini-4-argon":
+                if model == "gemini-4-hydrogen":
+                    self.assertEqual(config.thinking_config.thinking_level, "MEDIUM")
+                else:
+                    self.assertIsNone(config.thinking_config)
+                if model in ("gemini-4-argon", "gemini-4-hydrogen"):
                     self.assertIsNone(req.cache_name)
                     self.assertIsNone(config.cached_content)
                     self.assertIsNotNone(config.tools[0].google_search)

@@ -535,6 +535,9 @@ class GenerationService:
         so the cached system_instruction is used as a prefix.
         """
         config_kwargs: dict = {}
+        thinking_level = types.ThinkingLevel.MEDIUM if model == "gemini-4-hydrogen" else None
+        if thinking_level is not None:
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
         if cache_name:
             config_kwargs["cached_content"] = cache_name
         elif self._grounding_enabled:
@@ -549,6 +552,8 @@ class GenerationService:
                 posthog_props["$ai_session_id"] = session_id
             posthog_props["grounding_enabled"] = self._grounding_enabled
             posthog_props["consultation_stage"] = generation_stage
+            if thinking_level is not None:
+                posthog_props["thinking_level"] = thinking_level.value
             kwargs: dict = {
                 "model": model,
                 "contents": contents,

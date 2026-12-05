@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # is a conservative estimate. Below this the storage cost outweighs the
 # savings from cheaper cached reads, so we skip caching and send inline.
 MIN_CHARS_FOR_CACHE = 16_000
+IMPLICIT_CACHE_ONLY_MODELS = frozenset({"gemini-4-argon", "gemini-4-hydrogen"})
 
 
 class CacheManager:
@@ -58,10 +59,10 @@ class CacheManager:
         """Create a Gemini cache for the user's compilation.
 
         Returns (cache_name, skip_reason). cache_name is None when creation
-        was skipped or failed. Argon uses implicit caching; older models
-        may skip because the compilation is too small or creation failed.
+        was skipped or failed. Models with explicit caching may also skip
+        when the compilation is too small or cache creation fails.
         """
-        if self._model == "gemini-4-argon":
+        if self._model in IMPLICIT_CACHE_ONLY_MODELS:
             return None, "implicit_cache_only"
 
         if len(compilation_text) < MIN_CHARS_FOR_CACHE:
