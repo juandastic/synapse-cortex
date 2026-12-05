@@ -40,7 +40,6 @@ _QUERY_CHAR_LIMIT = 1600
 _GRAPH_FOLLOW_UP_WORD_LIMIT = 8
 _PRIOR_USER_QUERY_WORD_LIMIT = 30
 _ASSISTANT_QUERY_WORD_LIMIT = 20
-RAG_TIMEOUT_SECONDS = 3.0
 
 EDGE_AND_NODE_HYBRID_SEARCH_RRF = SearchConfig(
     edge_config=EDGE_HYBRID_SEARCH_RRF.edge_config,
@@ -221,10 +220,9 @@ async def _search_graph(
 ) -> SearchResults:
     if not search_graph:
         return SearchResults()
-    async with asyncio.timeout(RAG_TIMEOUT_SECONDS):
-        return await graphiti.search_(
-            query, config=EDGE_AND_NODE_HYBRID_SEARCH_RRF, group_ids=[user_id]
-        )
+    return await graphiti.search_(
+        query, config=EDGE_AND_NODE_HYBRID_SEARCH_RRF, group_ids=[user_id]
+    )
 
 
 async def retrieve_graph_rag_context(
@@ -427,7 +425,7 @@ async def maybe_run_graph_rag(
                 )
         return GraphRagOutcome(enabled=True, result=rag_result)
     except TimeoutError:
-        logger.warning("GraphRAG exceeded %.1fs; proceeding with core memory", RAG_TIMEOUT_SECONDS)
+        logger.warning("GraphRAG search timed out; proceeding with core memory")
         return GraphRagOutcome(enabled=False, skip_reason="timeout")
     except Exception:
         logger.exception("GraphRAG context retrieval failed, proceeding without it")

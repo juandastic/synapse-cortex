@@ -938,8 +938,8 @@ before the current clock and retrieved context, preserving a reusable prompt pre
 The persisted core uses day-level dates and no repeated source label per record;
 source timestamps remain unchanged, and intraday validity intervals retain their times.
 The compiler still uses its 120,000-character budget and character-based token estimate.
-Optional graph retrieval has a three-second deadline. On timeout it is cancelled and
-generation continues with the existing core memory.
+Cortex waits for the hybrid graph search before generation. If a dependency
+returns an error, generation uses the available memory.
 
 ### Overview
 
@@ -1562,6 +1562,7 @@ GraphRAG retrieval performance:
 | where ['attributes.rag.enabled'] == true
 | summarize
     requests = count(),
+    avg_search_ms = avg(['attributes.rag.search_duration_ms']),
     p95_search_ms = percentile(['attributes.rag.search_duration_ms'], 95),
     avg_injected_edges = avg(['attributes.rag.injected_edges_count']),
     avg_injected_nodes = avg(['attributes.rag.injected_nodes_count']),

@@ -336,24 +336,16 @@ async def test_episode_recall_does_not_require_partial_graph_metadata(with_metad
 
 @pytest.mark.parametrize("mode", ["no_edges", "timeout"])
 async def test_chat_retrieves_episode_without_graph_edges(mode, monkeypatch):
-    monkeypatch.setattr("app.services.graph_rag.RAG_TIMEOUT_SECONDS", 0.01)
     span = Mock()
     monkeypatch.setattr("app.services.graph_rag.capture_span", span)
-    cancelled = asyncio.Event()
-
-    async def graph_search(*args, **kwargs):
-        if mode == "no_edges":
-            return SimpleNamespace(edges=[], nodes=[])
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
-
     graph = SimpleNamespace(
         driver=episode_driver(
             [saved_episode("User: I felt invisible to my family at the wedding.")]
         ),
-        search_=AsyncMock(side_effect=graph_search),
+        search_=AsyncMock(
+            return_value=SimpleNamespace(edges=[], nodes=[]),
+            side_effect=TimeoutError if mode == "timeout" else None,
+        ),
     )
     request = chat_request(
         messages=[ChatMessage(role="user", content="What did I tell you about the wedding?")]
@@ -365,7 +357,6 @@ async def test_chat_retrieves_episode_without_graph_edges(mode, monkeypatch):
     assert "active memory in case of conflict" in request.system_instruction
     assert span.call_args.kwargs["output_data"][0]["content"] == "(conversation excerpts found)"
     assert request.compilation == "Already compiled memories"
-    assert cancelled.is_set() == (mode == "timeout")
 
 
 async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):

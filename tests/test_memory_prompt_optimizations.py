@@ -74,27 +74,32 @@ async def test_explicit_cache_does_not_duplicate_core_and_keeps_variable_context
 
 
 @pytest.mark.parametrize("provider", ["vertex", "openrouter"])
-async def test_slow_graph_is_cancelled_and_router_still_generates_with_core(monkeypatch, provider):
-    monkeypatch.setattr("app.services.graph_rag.RAG_TIMEOUT_SECONDS", 0.01)
-    cancelled = asyncio.Event()
-
+async def test_router_waits_for_slow_graph_and_generates_with_its_memory(provider):
     async def slow_search(*args, **kwargs):
         assert kwargs["group_ids"] == ["owner"]
-        try:
-            await asyncio.Event().wait()
-        finally:
-            cancelled.set()
+        # This result would have been discarded by the former three-second timeout.
+        await asyncio.sleep(3.05)
+        return SimpleNamespace(
+            edges=[],
+            nodes=[
+                SimpleNamespace(
+                    uuid="new", name="Julia", summary="Julia recently moved to Medellín."
+                )
+            ],
+        )
 
     class Generator:
         def validate_request(self, req):
             pass
 
         async def stream_chat_completion(self, req, **kwargs):
-            assert cancelled.is_set()
             assert req.compilation == "Julia es mi prima."
             assert req.system_instruction.startswith("Persona")
-            assert req.rag_usage_fields == {"rag_enabled": False}
-            yield "answer with core"
+            assert "Julia recently moved to Medellín." in req.system_instruction
+            assert req.rag_usage_fields["rag_enabled"] is True
+            assert req.rag_usage_fields["rag_nodes"] == 1
+            assert req.rag_usage_fields["rag_search_ms"] >= 3000
+            yield "answer with retrieved memory"
 
     req = request(provider=provider)
     response = await chat_completions(
@@ -113,7 +118,7 @@ async def test_slow_graph_is_cancelled_and_router_still_generates_with_core(monk
         object(),
         HydrationService(None),
     )
-    assert [chunk async for chunk in response.body_iterator] == ["answer with core"]
+    assert [chunk async for chunk in response.body_iterator] == ["answer with retrieved memory"]
 
 
 def test_compact_render_keeps_literal_facts_evidence_and_original_timestamps():
