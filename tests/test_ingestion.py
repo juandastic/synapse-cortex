@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 
-from app.schemas.models import IngestRequest
+from app.schemas.models import IngestMessage, IngestMetadata, IngestRequest
 from app.services.ingestion import IngestionService
 from app.services.job_store import create_job, get_job, remove_job
 
@@ -74,6 +74,7 @@ async def test_episode_preserves_user_details_and_limits_assistant_noise(ingest_
     assert args["group_id"] == "owner"
     guidance = args["custom_extraction_instructions"]
     assert "events the User describes" in guidance
+    assert "durable preference, dislike, avoidance, or adverse reaction" in guidance
     assert "Do not turn suggestions or interpretations by Assistant into facts" in guidance
     assert "only if the user explicitly supplied it" in guidance
     assert "Returning no relations is valid" in guidance
@@ -130,3 +131,236 @@ async def test_summary_timeout_still_enqueues_and_completes_committed_ingestion(
         "episode", "owner", None, ["I live in Bogota"]
     )
     changed.assert_awaited_once_with("owner")
+
+
+async def test_long_session_chunks_turns_with_monotonic_timestamps_and_per_chunk_evidence(
+    ingest_request,
+):
+    ingest_request.messages = []
+    for idx in range(6):
+        ingest_request.messages.append(
+            IngestMessage(
+                role="user",
+                content=f"Turn {idx} topic details: " + ("hair routine info " * 110),
+                timestamp=1000 + idx * 100,
+            )
+        )
+        ingest_request.messages.append(
+            IngestMessage(
+                role="assistant",
+                content=f"Reply {idx}: " + ("explanation " * 40),
+                timestamp=1050 + idx * 100,
+            )
+        )
+    ingest_request.metadata = IngestMetadata(
+        sessionStartedAt=1000,
+        sessionEndedAt=10_000,
+        messageCount=len(ingest_request.messages),
+    )
+
+    episode_calls = []
+
+    async def fake_add_episode(**kwargs):
+        idx = len(episode_calls) + 1
+        episode_calls.append(kwargs)
+        return SimpleNamespace(
+            nodes=[object()],
+            edges=[object(), object()],
+            episode=SimpleNamespace(uuid=f"ep-{idx}"),
+        )
+
+    changed = AsyncMock()
+    service = IngestionService(SimpleNamespace(add_episode=fake_add_episode), "test-model", changed)
+    service._summarize_episode = AsyncMock(side_effect=lambda body: f"summary:{body[:16]}")
+    service._store_episode_evidence = AsyncMock()
+    create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
+    await service._process_background(ingest_request.jobId, ingest_request)
+
+    assert len(episode_calls) >= 2
+    assert [c["name"] for c in episode_calls] == [
+        f"session_session_part_{i}" for i in range(1, len(episode_calls) + 1)
+    ]
+    ref_times = [c["reference_time"] for c in episode_calls]
+    assert ref_times == sorted(ref_times)
+    assert len(set(ref_times)) == len(ref_times)
+    assert ref_times[-1].timestamp() == pytest.approx(10.0)
+    combined_bodies = "\n\n".join(c["episode_body"] for c in episode_calls)
+    for idx in range(6):
+        assert f"Turn {idx} topic details:" in combined_bodies
+    assert service._store_episode_evidence.await_count == len(episode_calls)
+    changed.assert_awaited_once_with("owner")
+
+    job = get_job(ingest_request.jobId)
+    assert job.status == "completed"
+    assert job.nodes_extracted == len(episode_calls)
+    assert job.edges_extracted == 2 * len(episode_calls)
+    assert job.episode_id == f"ep-{len(episode_calls)}"
+
+
+def test_huge_session_caps_chunks_without_dropping_any_messages(ingest_request):
+    ingest_request.messages = [
+        ingest_request.messages[0].model_copy(
+            update={"content": f"Message {i}: " + ("x" * 3000), "timestamp": 1000 + i}
+        )
+        for i in range(25)
+    ]
+    service = IngestionService(SimpleNamespace(), "test-model")
+    chunks = service._chunk_messages(ingest_request.messages)
+    assert len(chunks) <= 10
+    assert max(len(chunk) for chunk in chunks) <= 3
+    flattened = [msg for chunk in chunks for msg in chunk]
+    assert flattened == ingest_request.messages
+
+
+async def test_partial_chunk_failure_continues_later_chunks_and_notifies_hydration(
+    ingest_request, monkeypatch
+):
+    monkeypatch.setattr("app.services.ingestion.CHUNK_RETRY_DELAY_SECONDS", 0)
+    ingest_request.messages = [
+        IngestMessage(
+            role="user",
+            content=f"Topic {i}: " + ("details " * 500),
+            timestamp=1000 + i * 100,
+        )
+        for i in range(3)
+    ]
+    ingest_request.metadata = IngestMetadata(
+        sessionStartedAt=1000,
+        sessionEndedAt=5000,
+        messageCount=3,
+    )
+    attempted_names = []
+
+    async def flaky_add_episode(**kwargs):
+        attempted_names.append(kwargs["name"])
+        if kwargs["name"].endswith("_part_2"):
+            raise RuntimeError("transient openrouter error")
+        return SimpleNamespace(
+            nodes=[object()],
+            edges=[object()],
+            episode=SimpleNamespace(uuid=f"ep-{kwargs['name']}"),
+        )
+
+    changed = AsyncMock()
+    service = IngestionService(
+        SimpleNamespace(add_episode=flaky_add_episode), "test-model", changed
+    )
+    service._summarize_episode = AsyncMock(return_value="chunk summary")
+    service._store_episode_evidence = AsyncMock()
+    create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
+    await service._process_background(ingest_request.jobId, ingest_request)
+
+    assert attempted_names == [
+        "session_session_part_1",
+        "session_session_part_2",
+        "session_session_part_2",
+        "session_session_part_3",
+    ]
+    assert service._store_episode_evidence.await_count == 2
+    changed.assert_awaited_once_with("owner")
+    job = get_job(ingest_request.jobId)
+    assert job.status == "failed"
+    assert "transient openrouter error" in job.error
+
+
+async def test_transient_chunk_error_succeeds_on_retry(ingest_request, monkeypatch):
+    monkeypatch.setattr("app.services.ingestion.CHUNK_RETRY_DELAY_SECONDS", 0)
+    ingest_request.messages = [
+        IngestMessage(
+            role="user",
+            content=f"Topic {i}: " + ("details " * 500),
+            timestamp=1000 + i * 100,
+        )
+        for i in range(2)
+    ]
+    ingest_request.metadata = IngestMetadata(
+        sessionStartedAt=1000,
+        sessionEndedAt=5000,
+        messageCount=2,
+    )
+    part2_attempts = 0
+
+    async def recovering_add_episode(**kwargs):
+        nonlocal part2_attempts
+        if kwargs["name"].endswith("_part_2"):
+            part2_attempts += 1
+            if part2_attempts == 1:
+                raise RuntimeError("temporary 502")
+        return SimpleNamespace(
+            nodes=[object()],
+            edges=[object()],
+            episode=SimpleNamespace(uuid=f"ep-{kwargs['name']}"),
+        )
+
+    changed = AsyncMock()
+    service = IngestionService(
+        SimpleNamespace(add_episode=recovering_add_episode), "test-model", changed
+    )
+    service._summarize_episode = AsyncMock(return_value="chunk summary")
+    service._store_episode_evidence = AsyncMock()
+    create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
+    await service._process_background(ingest_request.jobId, ingest_request)
+
+    assert part2_attempts == 2
+    assert service._store_episode_evidence.await_count == 2
+    changed.assert_awaited_once_with("owner")
+    assert get_job(ingest_request.jobId).status == "completed"
+
+
+async def test_resubmit_skips_already_ingested_chunks(ingest_request):
+    ingest_request.messages = [
+        IngestMessage(
+            role="user",
+            content=f"Topic {i}: " + ("details " * 500),
+            timestamp=1000 + i * 100,
+        )
+        for i in range(2)
+    ]
+    ingest_request.metadata = IngestMetadata(
+        sessionStartedAt=1000,
+        sessionEndedAt=5000,
+        messageCount=2,
+    )
+
+    class FakeSession:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def run(self, query, **params):
+            existing = (
+                {"uuid": "existing-part-1"}
+                if params["episode_name"] == "session_session_part_1"
+                else None
+            )
+            return SimpleNamespace(single=AsyncMock(return_value=existing))
+
+    added_names = []
+
+    async def fake_add_episode(**kwargs):
+        added_names.append(kwargs["name"])
+        return SimpleNamespace(
+            nodes=[object()],
+            edges=[object()],
+            episode=SimpleNamespace(uuid="new-part-2"),
+        )
+
+    graph = SimpleNamespace(
+        driver=SimpleNamespace(session=lambda: FakeSession()),
+        add_episode=fake_add_episode,
+    )
+    changed = AsyncMock()
+    service = IngestionService(graph, "test-model", changed)
+    service._summarize_episode = AsyncMock(return_value="chunk 2 summary")
+    service._store_episode_evidence = AsyncMock()
+    create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
+    await service._process_background(ingest_request.jobId, ingest_request)
+
+    assert added_names == ["session_session_part_2"]
+    service._store_episode_evidence.assert_awaited_once()
+    changed.assert_awaited_once_with("owner")
+    job = get_job(ingest_request.jobId)
+    assert job.status == "completed"
+    assert job.episode_id == "new-part-2"

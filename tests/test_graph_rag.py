@@ -19,8 +19,14 @@ def episode_driver(episodes=()):
     )
 
 
-def saved_episode(content="", owner="owner", user_turns=None, date="2026-12-03"):
-    return {"owner": owner, "date": date, "legacy_content": content, "user_turns": user_turns}
+def saved_episode(content="", owner="owner", user_turns=None, date="2026-12-03", summary=None):
+    return {
+        "owner": owner,
+        "date": date,
+        "summary": summary,
+        "legacy_content": content,
+        "user_turns": user_turns,
+    }
 
 
 def chat_request(**overrides):
@@ -385,3 +391,108 @@ async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):
     assert cancelled.is_set()
     assert outcome.enabled
     assert "hiking" in request.system_instruction
+
+
+async def test_episode_recall_includes_summary_alongside_excerpt_for_constraints():
+    summary = (
+        "Se habló del cabello ondulado natural: los geles y espumas han dado resultados "
+        "pesados o tiesos, mientras que la crema para peinar de Herbal Essences deja brillo."
+    )
+    driver = episode_driver(
+        [
+            saved_episode(
+                owner="other",
+                summary="Other user dislikes geles y espumas con Herbal Essences.",
+                user_turns=["Herbal Essences crema para peinar"],
+            ),
+            saved_episode(
+                date="2026-12-04",
+                summary=summary,
+                user_turns=[
+                    "Me gusta el shampoo y crema para peinar de Herbal Essences de leche de coco.",
+                    "Ya he probado también espumas y geles y me dejan el pelo tieso.",
+                ],
+            ),
+        ]
+    )
+    excerpts = await recall_episode_excerpts(
+        driver,
+        "La crema para peinar de Herbal Essences de leche de coco me deja el pelo brillante",
+        "owner",
+    )
+    assert len(excerpts) == 1
+    assert "Summary:" in excerpts[0]
+    assert "geles y espumas han dado resultados pesados o tiesos" in excerpts[0]
+    assert "User excerpt:" in excerpts[0]
+    assert "Herbal Essences" in excerpts[0]
+    assert "Other user" not in excerpts[0]
+    assert driver.execute_query.await_args.kwargs["max_summary_chars"] == 650
+
+
+async def test_episode_recall_collapses_duplicate_episodes_with_different_summaries():
+    driver = episode_driver(
+        [
+            saved_episode(
+                date="2026-12-04",
+                summary="Resumen A: los geles y espumas dejan el pelo pastoso.",
+                user_turns=["La crema para peinar de Herbal Essences me deja el pelo brillante."],
+            ),
+            saved_episode(
+                date="2026-12-04",
+                summary="Resumen B: la usuaria prefiere Herbal Essences sobre geles.",
+                user_turns=["La crema para peinar de Herbal Essences me deja el pelo brillante."],
+            ),
+            saved_episode(
+                date="2026-12-07",
+                summary="Moroccanoil Glimmer Shine es un spray libre de alcohol para pelo brillante.",
+                user_turns=["Busco un spray para el pelo brillante que ayude con el frizz."],
+            ),
+        ]
+    )
+    excerpts = await recall_episode_excerpts(
+        driver, "crema para peinar Herbal Essences pelo brillante", "owner"
+    )
+    assert len(excerpts) == 2
+    assert sum("Herbal Essences" in item for item in excerpts) == 1
+    assert any("Moroccanoil" in item for item in excerpts)
+
+
+async def test_typed_episode_requires_user_turn_hit_not_summary_only():
+    driver = episode_driver(
+        [
+            saved_episode(
+                date="2026-12-04",
+                summary="Se recomendaron geles y mousses para definir rizos.",
+                user_turns=["¿Qué crema hidratante recomiendas para piel seca?"],
+            ),
+        ]
+    )
+    excerpts = await recall_episode_excerpts(driver, "geles y mousses para definir rizos", "owner")
+    assert excerpts == []
+
+
+async def test_episode_recall_uses_summary_for_legacy_multiturn_episode_and_bounds_text():
+    long_summary = "Cabello ondulado: geles y espumas dejan el pelo pastoso y tieso.\n\n" + (
+        "detalle adicional " * 60
+    )
+    driver = episode_driver(
+        [
+            saved_episode(
+                content="User: Tengo piel seca.\n\nAssistant: Ok.\n\nUser: Unattributed turn.",
+                date="2026-11-20",
+                summary=long_summary,
+            ),
+            saved_episode(
+                content="User: Tengo piel seca.\n\nAssistant: Ok.\n\nUser: Geles y espumas.",
+                date="2026-11-19",
+                summary=None,
+            ),
+        ]
+    )
+    excerpts = await recall_episode_excerpts(driver, "geles y espumas para pelo ondulado", "owner")
+    assert len(excerpts) == 1
+    assert "[Conversation 2026-11-20] Summary:" in excerpts[0]
+    assert "geles y espumas dejan el pelo pastoso y tieso." in excerpts[0]
+    assert "Unattributed turn" not in excerpts[0]
+    assert "\n" not in excerpts[0]
+    assert len(excerpts[0]) <= 700

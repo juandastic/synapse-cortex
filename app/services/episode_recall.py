@@ -15,10 +15,12 @@ logger = logging.getLogger(__name__)
 EPISODE_SEARCH_TIMEOUT_SECONDS = 1.0
 _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
+_MAX_SUMMARY_CHARS = 600
+_MAX_SUMMARY_FETCH_CHARS = _MAX_SUMMARY_CHARS + 50
 _MAX_LEGACY_CHARS = 3600
 # Lucene ranks before Cypher can exclude corrections and retired evidence.
 _CANDIDATE_SCAN_LIMIT = 100
-_EPISODE_CANDIDATES = 6
+_EPISODE_CANDIDATES = 8
 _MAX_EXCERPTS = 2
 _PASSAGE_CHARS = 250
 _WORD = re.compile(r"[^\W_]+")
@@ -68,14 +70,15 @@ WHERE e.group_id = $user AND e.source = 'message'
                     AND localdatetime({datetime:r.invalid_at}) <= localdatetime()
                 END
     }
-// Later turns from legacy transcripts cannot be used as attributed evidence.
+// Later turns from legacy transcripts without summaries cannot be used as attributed evidence.
 WITH e, score
-ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid LIMIT $limit
+ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid LIMIT $limit
 RETURN e.group_id AS owner, toString(e.valid_at) AS date,
+    left(e.summary, $max_summary_chars) AS summary,
     [message IN e.recall_user_turns[..$max_turns] | left(message, $max_turn_chars)] AS user_turns,
     CASE WHEN e.recall_user_turns IS NULL
         THEN left(e.content, $legacy_chars) END AS legacy_content
-ORDER BY e.recall_user_turns IS NULL, score DESC, e.created_at DESC, e.uuid
+ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid
 """
 
 
@@ -99,7 +102,9 @@ def episode_query_terms(text: str) -> set[str]:
 def bounded_user_turns(messages: list[str]) -> list[str]:
     """Preserve typed user turns with a bounded size and sample both ends of long sessions."""
     if len(messages) > _MAX_USER_TURNS:
-        messages = messages[:8] + messages[-16:]
+        head_count = _MAX_USER_TURNS // 3
+        tail_count = _MAX_USER_TURNS - head_count
+        messages = messages[:head_count] + messages[-tail_count:]
     turns = []
     for text in messages:
         text = text.strip()
@@ -109,6 +114,26 @@ def bounded_user_turns(messages: list[str]) -> list[str]:
         if text:
             turns.append(text)
     return turns
+
+
+def _clean_summary(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    cleaned = " ".join(value.split())
+    if len(cleaned) <= _MAX_SUMMARY_CHARS:
+        return cleaned
+    return cleaned[: _MAX_SUMMARY_CHARS - 1].rsplit(" ", 1)[0] + "…"
+
+
+def _format_recalled_episode(date: str, summary: str, excerpt: str) -> str:
+    if summary and excerpt:
+        return (
+            f"- [Conversation {date}] Summary: {json.dumps(summary, ensure_ascii=False)} | "
+            f"User excerpt: {json.dumps(excerpt, ensure_ascii=False)}"
+        )
+    if summary:
+        return f"- [Conversation {date}] Summary: {json.dumps(summary, ensure_ascii=False)}"
+    return f"- [Conversation {date}] {json.dumps(excerpt, ensure_ascii=False)}"
 
 
 def _legacy_first_user_turn(content: str) -> list[str]:
@@ -161,7 +186,8 @@ async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str)
     if not terms:
         return []
     # Lucene's analyzer preserves accents. Search the spelling as entered
-    # alongside folded variants, then require normalized matches in user text.
+    # alongside folded variants, then require normalized matches in attributed
+    # user text (or stored session summaries for legacy multi-turn episodes).
     variants = {
         lucene_sanitize(word) + ("~1" if word.isalpha() and len(word) >= 3 else "")
         for word in terms
@@ -184,24 +210,36 @@ async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str)
             limit=_EPISODE_CANDIDATES,
             max_turns=_MAX_USER_TURNS,
             max_turn_chars=_MAX_TURN_CHARS,
+            max_summary_chars=_MAX_SUMMARY_FETCH_CHARS,
             legacy_chars=_MAX_LEGACY_CHARS,
             routing_="r",
         )
 
     minimum_matches = min(2, len(terms))
-    ranked = {}
+    ranked: dict[str, tuple[int, bool, str, str, str]] = {}
     for row in rows:
         if row["owner"] != user_id:
             continue
-        turns = row["user_turns"]
-        if turns is None:
-            turns = _legacy_first_user_turn(row["legacy_content"] or "")
-        excerpt, covered = _best_passage(turns, terms)
+        has_typed_turns = row["user_turns"] is not None
+        turns = (
+            row["user_turns"]
+            if has_typed_turns
+            else _legacy_first_user_turn(row["legacy_content"] or "")
+        )
+        excerpt, excerpt_covered = _best_passage(turns, terms)
+        summary = _clean_summary(row.get("summary"))
+        summary_covered = episode_query_terms(summary) & terms if summary else set()
+        if has_typed_turns and not excerpt_covered:
+            continue
+        covered = excerpt_covered | summary_covered
         if len(covered) >= minimum_matches:
             date = (row["date"] or "unknown date")[:10]
-            ranked.setdefault(excerpt, (len(covered), date))
-    best = sorted(ranked.items(), key=lambda item: item[1], reverse=True)[:_MAX_EXCERPTS]
+            key = excerpt or summary
+            candidate = (len(covered), bool(summary), date, summary, excerpt)
+            existing = ranked.get(key)
+            if existing is None or candidate[:3] > existing[:3]:
+                ranked[key] = candidate
+    best = sorted(ranked.values(), key=lambda item: item[:3], reverse=True)[:_MAX_EXCERPTS]
     return [
-        f"- [Conversation {date}] {json.dumps(excerpt, ensure_ascii=False)}"
-        for excerpt, (_, date) in best
+        _format_recalled_episode(date, summary, excerpt) for _, _, date, summary, excerpt in best
     ]

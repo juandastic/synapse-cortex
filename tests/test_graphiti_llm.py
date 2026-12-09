@@ -300,12 +300,17 @@ async def test_summary_uses_small_graph_client_and_preserves_context(make_client
     def handler(request):
         payload = json.loads(request.content)
         assert payload["model"] == "openai/small"
-        assert len(payload["messages"][-1]["content"]) == 8000
+        content = payload["messages"][-1]["content"]
+        assert len(content) <= 8000
+        assert content.startswith("START_MARKER")
+        assert "[...]" in content
+        assert content.endswith("END_MARKER")
         return httpx.Response(200, json=completion({"summary": "  Lives in Bogota.  "}))
 
     service = IngestionService(SimpleNamespace(llm_client=make_client(handler)), "openai/main")
+    long_text = "START_MARKER " + ("long conversation " * 1000) + " END_MARKER"
     with posthog_user_context("owner", "trace", "session"):
-        assert await service._summarize_episode("long conversation " * 1000) == "Lives in Bogota."
+        assert await service._summarize_episode(long_text) == "Lives in Bogota."
     properties = analytics.capture.call_args.kwargs["properties"]
     assert properties["$ai_session_id"] == "session"
     assert properties["prompt_name"] == "ingestion.episode_summary"

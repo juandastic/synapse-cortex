@@ -32,11 +32,17 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
     new_text = "Me mudé a Medellín y me sentí muy sola durante la mudanza."
     past_text = "Trabajé en Acme hasta 2020 y la despedida fue humillante."
     future_text = "Mi contrato con Zenit termina en junio y me angustia."
+    legacy_text = (
+        "User: Tengo piel seca.\n\nAssistant: Entendido.\n\n"
+        "User: Los geles y espumas me dejan el pelo pastoso."
+    )
+    legacy_summary = "Pelo ondulado: los geles y espumas dejan el pelo pastoso y tieso."
     episodes = [
-        ["old", old_date, old_text, ["bogota"]],
-        ["new", new_date, new_text, ["medellin", "bogota"]],
-        ["past", new_date, past_text, ["acme"]],
-        ["future", new_date, future_text, ["zenit"]],
+        ["old", old_date, old_text, [old_text], ["bogota"], "Vivía en Bogotá con trancón."],
+        ["new", new_date, new_text, [new_text], ["medellin", "bogota"], "Se mudó a Medellín."],
+        ["past", new_date, past_text, [past_text], ["acme"], None],
+        ["future", new_date, future_text, [future_text], ["zenit"], None],
+        ["legacy", new_date, legacy_text, None, [], legacy_summary],
     ]
     relations = [
         ["bogota", "old", new_date, new_date],
@@ -60,9 +66,10 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
                 """
                 UNWIND $episodes AS episode
                 CREATE (:Episodic {uuid: $owner + episode[0], group_id: $owner,
-                    source: 'message', content: episode[2], recall_user_turns: [episode[2]],
+                    source: 'message', content: episode[2], recall_user_turns: episode[3],
+                    summary: episode[5],
                     valid_at: episode[1], created_at: episode[1],
-                    entity_edges: [edge IN episode[3] | $owner + edge]})
+                    entity_edges: [edge IN episode[4] | $owner + edge]})
                 """,
                 owner=owner,
                 episodes=episodes,
@@ -81,8 +88,10 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
             assert not await recall_episode_excerpts(driver, "Bogotá y el trancón", owner)
             for query, expected in [
                 ("Medellín y la mudanza", new_text),
+                ("Medellín y la mudanza", "Se mudó a Medellín."),
                 ("Acme y la despedida", past_text),
                 ("Contrato con Zenit", future_text),
+                ("geles y espumas pelo pastoso", legacy_summary),
             ]:
                 excerpts = await recall_episode_excerpts(driver, query, owner)
                 assert len(excerpts) == 1
