@@ -1,4 +1,4 @@
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Discriminator, Field, Tag, model_serializer
 
@@ -178,6 +178,14 @@ class ChatCompletionRequest(BaseModel):
     )
     session_id: str | None = Field(
         default=None, description="Convex session ID for PostHog $ai_session_id grouping"
+    )
+    trace_id: str | None = Field(
+        default=None,
+        description="Optional client-supplied PostHog $ai_trace_id for cross-service correlation",
+    )
+    trace_properties: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional properties merged onto the PostHog $ai_trace (non-primitives ignored)",
     )
     rag_usage_fields: dict[str, object] = Field(default_factory=dict, exclude=True)
     posthog_trace_id: str = Field(default="", exclude=True)

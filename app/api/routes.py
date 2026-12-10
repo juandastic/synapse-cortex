@@ -542,7 +542,13 @@ async def chat_completions(
     )
 
     # --- PostHog trace: emit early so RAG span and generation group under it ---
-    request.posthog_trace_id = new_trace_id()
+    supplied_trace_id = (request.trace_id or "").strip()
+    request.posthog_trace_id = supplied_trace_id or new_trace_id()
+    extra_trace_props = {
+        key: value
+        for key, value in (request.trace_properties or {}).items()
+        if not key.startswith("$") and isinstance(value, (str, int, float, bool))
+    }
     try:
         capture_trace(
             request.user_id or "anonymous",
@@ -550,6 +556,7 @@ async def chat_completions(
             name="chat_completion",
             session_id=request.session_id,
             properties={
+                **extra_trace_props,
                 "cache_enabled": request.cache_name is not None,
                 "cache_skip_reason": cache_skip_reason,
                 "cache_compilation_size_chars": len(request.compilation or ""),
