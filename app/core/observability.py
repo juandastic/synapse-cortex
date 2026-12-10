@@ -100,11 +100,18 @@ def classify_error(exc: Exception) -> tuple[str, str]:
 
 def extract_upstream_status_code(exc: Exception) -> int | None:
     """Best-effort extraction of upstream HTTP status code from SDK exceptions."""
+    code = getattr(exc, "code", None)
+    if isinstance(code, int) and 100 <= code <= 599:
+        return code
+
     response = getattr(exc, "response", None)
-    if response is not None and hasattr(response, "status_code"):
-        return response.status_code
+    if response is not None:
+        for attr in ("status_code", "status"):
+            val = getattr(response, attr, None)
+            if isinstance(val, int) and 100 <= val <= 599:
+                return val
 
     status_code = getattr(exc, "status_code", None)
-    if isinstance(status_code, int):
+    if isinstance(status_code, int) and 100 <= status_code <= 599:
         return status_code
     return None

@@ -25,11 +25,16 @@ class Settings(BaseSettings):
     # Google Gemini API auth. Full Vertex AI (GCP_PROJECT + credentials) is
     # required for context caching. VERTEX_API_KEY uses Express Mode which
     # does not support the caching API. GOOGLE_API_KEY uses AI Studio.
+    # Optional GEMINI_PRIMARY_API_KEY uses Google AI Studio as primary for chat
+    # and explicit caches while falling back automatically to Vertex AI on
+    # depleted credits / quota / billing errors.
     gcp_project: str = ""
     gcp_location: str = "global"
     gcp_credentials_json: str = ""
     vertex_api_key: str = ""
     google_api_key: str = ""
+    gemini_primary_api_key: str = ""
+    gemini_primary_cooldown_seconds: int = 21600
     # Shared server credential for OpenRouter chat and graph processing.
     open_router_api_key: str = ""
     # Direct OpenAI credential for voice dictation only. Never sent to clients.
@@ -179,6 +184,31 @@ def create_posthog_genai_client(settings: Settings, posthog_client):
 
     wrapped.models = ContextualGeminiModels(wrapped.models)
     # Graphiti uses .aio.models; generation uses .models directly.
+    wrapped.aio = SimpleNamespace(models=wrapped.models)
+    return wrapped, raw_client
+
+
+def create_ai_studio_genai_client(api_key: str) -> genai.Client:
+    """Create a raw Google AI Studio client from an explicit API key."""
+    logger.info("GenAI primary auth: Google AI Studio (GEMINI_PRIMARY_API_KEY) | caching=supported")
+    return genai.Client(api_key=api_key)
+
+
+def create_posthog_ai_studio_genai_client(api_key: str, posthog_client):
+    """Create a PostHog-wrapped async Google AI Studio client.
+
+    Returns (wrapped_client, raw_genai_client).
+    """
+    from posthog.ai.gemini import AsyncClient
+
+    wrapped = AsyncClient(
+        posthog_client=posthog_client,
+        api_key=api_key,
+    )
+    raw_client = wrapped.models._client
+    from app.core.posthog import ContextualGeminiModels
+
+    wrapped.models = ContextualGeminiModels(wrapped.models)
     wrapped.aio = SimpleNamespace(models=wrapped.models)
     return wrapped, raw_client
 

@@ -16,6 +16,12 @@ import httpx
 from google.genai import types
 from opentelemetry import trace
 
+from app.core.gemini_failover import (
+    GeminiBackendFailover,
+    extract_genai_status_code,
+    is_primary_fallback_error,
+    is_vertex_cache_name,
+)
 from app.core.observability import (
     classify_error,
     extract_upstream_status_code,
@@ -99,11 +105,27 @@ def _spawn_background(coro) -> None:
 class GenerationService:
     """Service for generating chat completions using Google Gemini."""
 
-    def __init__(self, client, *, grounding_enabled: bool = True):
+    def __init__(
+        self,
+        client,
+        *,
+        grounding_enabled: bool = True,
+        primary_client=None,
+        failover: GeminiBackendFailover | None = None,
+    ):
         self._client = client
+        self._primary_client = primary_client
+        self._failover = failover
         self._grounding_enabled = grounding_enabled
-        # Detect if the client is a PostHog-wrapped AsyncClient
-        self._is_posthog_client = hasattr(client, "models") and hasattr(client.models, "_ph_client")
+
+    @staticmethod
+    def _is_posthog_client(client) -> bool:
+        return hasattr(client, "models") and hasattr(client.models, "_ph_client")
+
+    def _use_primary_backend(self) -> bool:
+        return self._primary_client is not None and (
+            self._failover is None or self._failover.primary_available()
+        )
 
     async def stream_chat_completion(
         self,
@@ -148,10 +170,35 @@ class GenerationService:
         ) as span:
             try:
                 span.add_event("prepare_input")
+                # Select primary AI Studio vs fallback Vertex backend.
+                # Avoid sending a cache created on one backend to the other.
+                active_cache_name = request.cache_name
+                attempt_primary = self._use_primary_backend()
+                if (
+                    attempt_primary
+                    and active_cache_name
+                    and is_vertex_cache_name(active_cache_name)
+                ):
+                    if request.compilation:
+                        active_cache_name = None
+                    else:
+                        attempt_primary = False
+                elif (
+                    not attempt_primary
+                    and self._primary_client is not None
+                    and active_cache_name
+                    and not is_vertex_cache_name(active_cache_name)
+                ):
+                    if request.compilation:
+                        active_cache_name = None
+
+                active_backend = "ai_studio" if attempt_primary else "vertex"
+                active_client = self._primary_client if attempt_primary else self._client
+                backend_fallback_triggered = False
+
                 # When cache_name is present, the compilation is already in
                 # the Gemini cache as system_instruction — don't re-send it.
-                use_cache = request.cache_name is not None
-                active_cache_name = request.cache_name
+                use_cache = active_cache_name is not None
                 gemini_contents = await self._build_contents(
                     request,
                     inline_compilation=not use_cache,
@@ -159,6 +206,7 @@ class GenerationService:
                 set_span_attributes(
                     span,
                     {
+                        "chat.backend": active_backend,
                         "chat.gemini_contents_count": len(gemini_contents),
                         "chat.phase": "request_upstream",
                     },
@@ -184,13 +232,19 @@ class GenerationService:
 
                 # Use async streaming — route through PostHog wrapper or raw client.
                 # The Google SDK is lazy: the HTTP request only happens on first
-                # iteration, so cache errors surface when we pull the first chunk,
-                # not when we `await` the stream factory. We peek the first chunk
-                # under a try/except to enable cache-error fallback BEFORE any
-                # bytes are yielded to the client.
+                # iteration, so cache/billing errors surface when we pull the first
+                # chunk, not when we `await` the stream factory. We peek the first
+                # chunk under a try/except to enable backend/cache fallback BEFORE
+                # any content bytes are yielded to the client.
                 span.add_event("request_upstream")
 
-                async def _open_and_peek(cache_name_to_use: str | None):
+                async def _open_and_peek(
+                    client_to_use,
+                    cache_name_to_use: str | None,
+                    backend_name: str,
+                    *,
+                    is_fallback: bool = False,
+                ):
                     s = await self._stream_gemini(
                         request.model,
                         gemini_contents,
@@ -199,6 +253,9 @@ class GenerationService:
                         session_id=request.session_id,
                         generation_stage=request.generation_stage,
                         cache_name=cache_name_to_use,
+                        client=client_to_use,
+                        auth_backend=backend_name,
+                        backend_fallback=is_fallback,
                     )
                     iterator = s.__aiter__()
                     try:
@@ -207,6 +264,57 @@ class GenerationService:
                         first = None
                     return iterator, first
 
+                async def _fallback_to_vertex(err: Exception):
+                    nonlocal active_backend, active_client, backend_fallback_triggered
+                    nonlocal use_cache, active_cache_name, gemini_contents
+                    _, trigger_cooldown = is_primary_fallback_error(err)
+                    err_summary = truncate_error_message(str(err))
+                    err_status = extract_genai_status_code(err)
+                    if trigger_cooldown and self._failover is not None:
+                        self._failover.mark_primary_exhausted(err_summary)
+                    logger.warning(
+                        "Primary AI Studio generation failed (status=%s, cooldown=%s); "
+                        "falling back to Vertex AI: %s",
+                        err_status,
+                        trigger_cooldown,
+                        err,
+                    )
+                    backend_fallback_triggered = True
+                    active_backend = "vertex"
+                    active_client = self._client
+                    span.add_event(
+                        "chat_backend_fallback",
+                        {
+                            "from_backend": "ai_studio",
+                            "to_backend": "vertex",
+                            "status_code": err_status or 0,
+                            "trigger_cooldown": trigger_cooldown,
+                            "error": err_summary,
+                        },
+                    )
+                    set_span_attributes(
+                        span,
+                        {
+                            "chat.backend": active_backend,
+                            "chat.backend_fallback_triggered": True,
+                            "chat.backend_fallback_error": err_summary,
+                            "chat.backend_fallback_status_code": err_status,
+                        },
+                    )
+                    if use_cache:
+                        use_cache = False
+                        active_cache_name = None
+                        gemini_contents = await self._build_contents(
+                            request,
+                            inline_compilation=True,
+                        )
+                    return await _open_and_peek(
+                        active_client,
+                        None,
+                        active_backend,
+                        is_fallback=True,
+                    )
+
                 # Fire-and-forget TTL bump alongside the upstream call so
                 # idle gaps between a user's requests don't silently expire
                 # the cache. Runs concurrently — no added latency.
@@ -214,16 +322,18 @@ class GenerationService:
                     _spawn_background(cache_manager.refresh_ttl(active_cache_name))
 
                 try:
-                    stream_iter, first_chunk = await _open_and_peek(active_cache_name)
+                    stream_iter, first_chunk = await _open_and_peek(
+                        active_client,
+                        active_cache_name,
+                        active_backend,
+                    )
                 except Exception as open_err:
-                    # Any failure on the first cached upstream call falls back
-                    # to a no-cache retry. The fallback also recovers from
-                    # non-cache errors (e.g. transient 5xx, model resolution
-                    # blips) at the cost of one extra round-trip when the
-                    # second call fails the same way. Trace attributes
-                    # (cache.fallback_triggered / cache.fallback_error) make
-                    # this visible in Axiom regardless of root cause.
-                    if use_cache:
+                    should_backend_fallback, _ = (
+                        is_primary_fallback_error(open_err) if attempt_primary else (False, False)
+                    )
+                    if should_backend_fallback:
+                        stream_iter, first_chunk = await _fallback_to_vertex(open_err)
+                    elif use_cache:
                         logger.warning(
                             "Gemini cached call failed, falling back to full prompt (cache=%s): %s",
                             active_cache_name,
@@ -247,9 +357,22 @@ class GenerationService:
                             request,
                             inline_compilation=True,
                         )
-                        stream_iter, first_chunk = await _open_and_peek(None)
+                        try:
+                            stream_iter, first_chunk = await _open_and_peek(
+                                active_client,
+                                None,
+                                active_backend,
+                            )
+                        except Exception as retry_err:
+                            if attempt_primary and is_primary_fallback_error(retry_err)[0]:
+                                stream_iter, first_chunk = await _fallback_to_vertex(retry_err)
+                            else:
+                                raise
                     else:
                         raise
+
+                if active_backend == "ai_studio" and self._failover is not None:
+                    self._failover.mark_primary_healthy()
 
                 async def _chunks():
                     if first_chunk is not None:
@@ -528,12 +651,17 @@ class GenerationService:
         session_id: str | None = None,
         generation_stage: str = "response",
         cache_name: str | None = None,
+        *,
+        client=None,
+        auth_backend: str = "vertex",
+        backend_fallback: bool = False,
     ):
         """Route streaming through PostHog wrapper (auto-tracked) or raw client.
 
         When ``cache_name`` is provided, ``cached_content`` is passed to Gemini
         so the cached system_instruction is used as a prefix.
         """
+        target_client = client or self._client
         config_kwargs: dict = {}
         thinking_level = types.ThinkingLevel.MEDIUM if model == "gemini-4-hydrogen" else None
         if thinking_level is not None:
@@ -546,12 +674,15 @@ class GenerationService:
             config_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
         config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
 
-        if self._is_posthog_client:
+        if self._is_posthog_client(target_client):
             posthog_props: dict[str, object] = {}
             if session_id:
                 posthog_props["$ai_session_id"] = session_id
             posthog_props["grounding_enabled"] = self._grounding_enabled
             posthog_props["consultation_stage"] = generation_stage
+            posthog_props["gemini_auth_backend"] = auth_backend
+            if backend_fallback:
+                posthog_props["gemini_backend_fallback"] = True
             if thinking_level is not None:
                 posthog_props["thinking_level"] = thinking_level.value
             kwargs: dict = {
@@ -564,12 +695,12 @@ class GenerationService:
                 kwargs["posthog_properties"] = posthog_props
             if config is not None:
                 kwargs["config"] = config
-            return await self._client.models.generate_content_stream(**kwargs)
+            return await target_client.models.generate_content_stream(**kwargs)
 
         raw_kwargs: dict = {"model": model, "contents": contents}
         if config is not None:
             raw_kwargs["config"] = config
-        return await self._client.aio.models.generate_content_stream(**raw_kwargs)
+        return await target_client.aio.models.generate_content_stream(**raw_kwargs)
 
     async def _download_image(self, url: str) -> tuple[bytes, str]:
         """

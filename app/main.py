@@ -15,10 +15,13 @@ from neo4j import AsyncGraphDatabase
 from app.api.routes import router
 from app.core.config import (
     HYDRATION_MODEL,
+    create_ai_studio_genai_client,
     create_genai_client,
+    create_posthog_ai_studio_genai_client,
     create_posthog_genai_client,
     get_settings,
 )
+from app.core.gemini_failover import GeminiBackendFailover
 from app.core.graphiti_client import create_graphiti
 from app.core.graphiti_llm import OpenRouterGraphitiClient
 from app.core.posthog import get_posthog, init_posthog, shutdown_posthog
@@ -105,6 +108,32 @@ async def lifespan(app: FastAPI):
     await graphiti.build_indices_and_constraints()
     logger.info("Graphiti indices and constraints initialized")
 
+    # Optional primary Google AI Studio client for chat & explicit caches,
+    # falling back automatically to the default Vertex client when credits deplete.
+    primary_generation_client = None
+    primary_raw_genai_client = None
+    gemini_failover = None
+    if settings.gemini_primary_api_key:
+        if posthog_client:
+            primary_generation_client, primary_raw_genai_client = (
+                create_posthog_ai_studio_genai_client(
+                    settings.gemini_primary_api_key,
+                    posthog_client,
+                )
+            )
+        else:
+            primary_raw_genai_client = create_ai_studio_genai_client(
+                settings.gemini_primary_api_key
+            )
+            primary_generation_client = primary_raw_genai_client
+        gemini_failover = GeminiBackendFailover(
+            cooldown_seconds=settings.gemini_primary_cooldown_seconds,
+        )
+        logger.info(
+            "Gemini chat primary backend enabled: AI Studio -> fallback Vertex AI (cooldown=%ds)",
+            settings.gemini_primary_cooldown_seconds,
+        )
+
     # Cache manager uses the raw client because the PostHog AsyncClient
     # wrapper does not expose the .caches API. Cache model MUST match the
     # chat model (Gemini caches are model-bound).
@@ -115,6 +144,8 @@ async def lifespan(app: FastAPI):
         # Shorter TTL reduces post-session idle storage; fallback handles rare misses.
         default_ttl="900s",
         grounding_enabled=settings.grounding_enabled,
+        primary_client=primary_raw_genai_client,
+        failover=gemini_failover,
     )
 
     # Initialize services
@@ -138,6 +169,8 @@ async def lifespan(app: FastAPI):
     generation_service = GenerationService(
         generation_client,
         grounding_enabled=settings.grounding_enabled,
+        primary_client=primary_generation_client,
+        failover=gemini_failover,
     )
     graph_service = GraphService(neo4j_driver, graphiti, persisted.changed)
     notion_export_service = NotionExportService(
