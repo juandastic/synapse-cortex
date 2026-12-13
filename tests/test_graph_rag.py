@@ -631,13 +631,16 @@ async def test_semantic_rank_and_future_validity_survive_lexical_noise():
 
     now = datetime.now(UTC)
 
-    def edge(i, fact, end=None):
-        return SimpleNamespace(uuid=str(i), name="FACT", fact=fact, valid_at=None, invalid_at=end)
+    def edge(i, fact, end=None, expired=None):
+        return SimpleNamespace(
+            uuid=str(i), name="FACT", fact=fact, valid_at=None, invalid_at=end, expired_at=expired
+        )
 
     results = SimpleNamespace(
         edges=[
             edge(0, "expired record", now - timedelta(days=1)),
-            edge(1, "semantic winner", now + timedelta(days=1)),
+            edge(1, "semantic winner", now + timedelta(days=1), now),
+            edge(21, "superseded record", expired=now),
         ]
         + [edge(i, "necesito") for i in range(2, 20)],
         nodes=[SimpleNamespace(uuid="first", name="semantic node", summary="example")]
@@ -655,6 +658,8 @@ async def test_semantic_rank_and_future_validity_survive_lexical_noise():
     )
     assert "semantic winner" in req.system_instruction and "semantic node" in req.system_instruction
     assert "expired record" not in req.system_instruction
+    assert "superseded record" not in req.system_instruction
+    assert f"[until: {now + timedelta(days=1):%Y-%m-%d}]" in req.system_instruction
 
 
 @pytest.mark.parametrize("mode", ["casual", "complete", "missing", "temporal"])

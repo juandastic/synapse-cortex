@@ -185,6 +185,8 @@ def format_edges(edges: list[EntityEdge]) -> str:
         line = f"- ({verb}) {fact}"
         if edge.valid_at:
             line += f" [since: {edge.valid_at.strftime('%Y-%m-%d')}]"
+        if getattr(edge, "invalid_at", None):
+            line += f" [until: {edge.invalid_at:%Y-%m-%d}]"
         lines.append(line)
     return "\n".join(lines)
 
@@ -335,7 +337,8 @@ async def retrieve_graph_rag_context(
         end = getattr(edge, "invalid_at", None)
         if end and end.tzinfo is None:
             end = end.replace(tzinfo=UTC)
-        return not getattr(edge, "expired_at", None) and (end is None or end > now)
+        # Graphiti sets expired_at immediately even for a scheduled future end.
+        return end > now if end is not None else not getattr(edge, "expired_at", None)
 
     active_edges = [e for e in results.edges if active(e)]
     try:

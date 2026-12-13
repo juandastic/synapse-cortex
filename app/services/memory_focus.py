@@ -111,6 +111,8 @@ def focus_memory(compilation, edges, included, current, previous):
     for edge in edges:
         if edge.uuid in included:
             date = f" [desde {edge.valid_at:%Y-%m-%d}]" if edge.valid_at else ""
+            if getattr(edge, "invalid_at", None):
+                date += f" [hasta {edge.invalid_at:%Y-%m-%d}]"
             consider("- " + " ".join(edge.fact.split()) + date, True)
     best = sorted(ranked.values(), key=lambda item: item[0], reverse=True)[:6]
     return _GUIDANCE + "\n".join(line for _, line in best) if best else ""
