@@ -236,6 +236,14 @@ class IngestionService:
                             posthog_trace_id=posthog_trace_id,
                             episode_content=chunk_content,
                             messages=chunk_messages,
+                            closed_edges=[
+                                edge.uuid
+                                for edge in result.edges
+                                if getattr(edge, "invalid_at", None)
+                                and getattr(edge, "expired_at", None)
+                                and (getattr(edge, "episodes", None) or [])[:1]
+                                == [result.episode.uuid]
+                            ],
                         )
 
                 if failed_chunks > 0:
@@ -365,6 +373,7 @@ class IngestionService:
         posthog_trace_id: str,
         episode_content: str,
         messages: list[IngestMessage],
+        closed_edges: list[str],
     ) -> None:
         summary = None
         try:
@@ -385,6 +394,7 @@ class IngestionService:
                     user_id,
                     summary,
                     bounded_user_turns([msg.content for msg in messages if msg.role == "user"]),
+                    closed_edges,
                 ),
                 timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
             )
@@ -435,19 +445,26 @@ class IngestionService:
             return None
 
     async def _store_episode_evidence(
-        self, episode_uuid: str, user_id: str, summary: str | None, user_turns: list[str]
+        self,
+        episode_uuid: str,
+        user_id: str,
+        summary: str | None,
+        user_turns: list[str],
+        closed_edges: list[str],
     ) -> None:
         async with self.graphiti.driver.session() as session:
             await session.run(
                 """
                 MATCH (e:Episodic {uuid: $uuid, group_id: $user_id})
                 SET e.summary = coalesce($summary, e.summary),
-                    e.recall_user_turns = $user_turns
+                    e.recall_user_turns = $user_turns,
+                    e.recall_closed_edges = $closed_edges
                 """,
                 uuid=episode_uuid,
                 user_id=user_id,
                 summary=summary,
                 user_turns=user_turns,
+                closed_edges=closed_edges,
             )
 
     def _should_ingest(self, messages: list[IngestMessage]) -> bool:

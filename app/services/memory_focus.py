@@ -51,45 +51,52 @@ def longitudinal(text: str) -> bool:
 def focus_memory(compilation, edges, included, current, previous):
     """Promote up to six relevant records, including hits outside the graph top 30."""
     terms = keywords(current)
-    if not terms:
+    if not terms or not longitudinal(current):
         return ""
-    temporal = longitudinal(current)
-    prior = keywords(previous) if temporal else set()
+    prior = keywords(previous)
     ranked = {}
+    compiled_facts = set()
 
     def consider(line, hit=False, topic=None):
         if len(line) > 750:
             return
         record = _RECORD.sub("", line)
         fact = _DATES.sub("", record)
+        canonical = " ".join(fact.removeprefix("- ").casefold().split())
+        if hit and canonical in compiled_facts:
+            return
+        if not hit:
+            compiled_facts.add(canonical)
         words = keywords(fact)
         overlap = len(words & terms)
         related = min(3, len(words & prior))
         topic_match = len((topic or set()) & terms) + int(len((topic or set()) & prior) >= 2)
         # Spanish verb forms often share a stem with a topic noun (trabaja/trabajo).
-        if temporal and topic_match and not overlap:
+        if topic_match and not overlap and _BOUNDARY.search(fact):
             overlap = int(
                 any(len(term) >= 6 and term[:-1] == word[:-1] for term in terms for word in words)
             )
         if not overlap and not (
-            temporal and (related or topic_match) and (longitudinal(fact) or _BOUNDARY.search(fact))
+            (related or topic_match) and (longitudinal(fact) or _BOUNDARY.search(fact))
         ):
             return
         score = 2 * overlap + related + int(hit)
-        if temporal:
-            score += 2 * min(2, topic_match)
-            if _CHANGE.search(fact):
-                score += 7 + 5 * min(2, len(_CHANGE.findall(fact)) - 1)
-            if "[desde " in line and _BOUNDARY.search(fact) and topic_match:
-                # Emphasize a reported change to the topic itself, dated independently
-                # of the conversation. Avoid boosting incidental dates in long stories.
-                date = line.split("[desde ")[-1][:10]
-                if date not in line.split("]", 1)[0] and words & (topic or set()):
-                    score += 10 if len(fact) < 260 else 3
-            if "[hasta " in line:
-                score -= 4
-            if "assistant" in fact.casefold():
-                score -= 12
+        score += 2 * min(2, topic_match)
+        if _CHANGE.search(fact):
+            score += 7 + 5 * min(2, len(_CHANGE.findall(fact)) - 1)
+        if "[desde " in line and _BOUNDARY.search(fact) and topic_match:
+            # Emphasize a reported change to the topic itself, dated independently
+            # of the conversation. Avoid boosting incidental dates in long stories.
+            date = line.split("[desde ")[-1][:10]
+            if date not in line.split("]", 1)[0] and words & (topic or set()):
+                score += 10 if len(fact) < 260 else 3
+        if "[hasta " in line:
+            score -= 4
+        if re.search(
+            r"(?i)\b(?:assistant|asistente) (?:dijo|indica|afirma|respondi[oó]|sugiere|said|replied)\b",
+            fact,
+        ):
+            score -= 12
         if score >= 3:
             key = record.removeprefix("- ").casefold()
             if key not in ranked or score > ranked[key][0]:

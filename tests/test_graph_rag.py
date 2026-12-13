@@ -567,7 +567,7 @@ def test_longitudinal_question_retains_middle_and_previous_user_anchor():
         ),
     ]
     query = build_search_query(messages)
-    assert "rehabilitacion" in query and "escritura" in query
+    assert "rehabilitación" in query and "escritura" in query
     assert "Especulación" not in query and len(query.split()) <= 96
 
 
@@ -623,4 +623,68 @@ def test_previous_anchors_cannot_trigger_episode_recall():
         ChatMessage(role="user", content="Rehabilitación deportiva"),
         ChatMessage(role="user", content="¿Cómo va mi escritura durante todos estos meses?"),
     ]
-    assert "rehabilitacion" not in build_search_query(messages, include_recent_context=False)
+    assert "rehabilitación" not in build_search_query(messages, include_recent_context=False)
+
+
+async def test_semantic_rank_and_future_validity_survive_lexical_noise():
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+
+    def edge(i, fact, end=None):
+        return SimpleNamespace(uuid=str(i), name="FACT", fact=fact, valid_at=None, invalid_at=end)
+
+    results = SimpleNamespace(
+        edges=[
+            edge(0, "expired record", now - timedelta(days=1)),
+            edge(1, "semantic winner", now + timedelta(days=1)),
+        ]
+        + [edge(i, "necesito") for i in range(2, 20)],
+        nodes=[SimpleNamespace(uuid="first", name="semantic node", summary="example")]
+        + [SimpleNamespace(uuid=str(i), name="hablar", summary="necesito") for i in range(20)],
+    )
+    req = chat_request(
+        messages=[
+            ChatMessage(
+                role="user", content="Necesito hablar sobre trabajo problemas personales familiares"
+            )
+        ]
+    )
+    await maybe_run_graph_rag(
+        req, SimpleNamespace(driver=episode_driver(), search_=AsyncMock(return_value=results))
+    )
+    assert "semantic winner" in req.system_instruction and "semantic node" in req.system_instruction
+    assert "expired record" not in req.system_instruction
+
+
+@pytest.mark.parametrize("mode", ["casual", "complete", "missing", "temporal"])
+async def test_focus_gates_and_preserves_the_compiled_source_date(mode):
+    fact = "La evolución de mi escritura favorita ha sido constante."
+    line = "- [episodio 2026-12-09] " + fact + " [desde 2026-11-29T10:01:00]"
+    req = chat_request(
+        compilation=line,
+        messages=[
+            ChatMessage(
+                role="user",
+                content="mi escritura ha sido constante"
+                if mode != "casual"
+                else "Quiero hablar de mi escritura favorita",
+            )
+        ],
+    )
+    if mode == "complete":
+        req.compilationMetadata.is_partial = False
+    if mode == "missing":
+        req.compilationMetadata = None
+    hit = SimpleNamespace(uuid="known-edge", fact=fact, valid_at=None)
+    graph = SimpleNamespace(
+        driver=episode_driver(),
+        search_=AsyncMock(return_value=SimpleNamespace(edges=[hit], nodes=[])),
+    )
+    result = await maybe_run_graph_rag(req, graph)
+    if mode == "temporal":
+        assert line in req.system_instruction and req.system_instruction.count(fact) == 1
+    else:
+        assert req.system_instruction == "Be kind"
+        if mode != "casual":
+            assert not result.enabled and result.skip_reason

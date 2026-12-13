@@ -12,7 +12,7 @@ from graphiti_core.search.search_utils import fulltext_query
 
 logger = logging.getLogger(__name__)
 
-EPISODE_SEARCH_TIMEOUT_SECONDS = 2.5
+EPISODE_SEARCH_TIMEOUT_SECONDS = 1.5
 _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
 _MAX_SUMMARY_CHARS = 600
@@ -67,9 +67,14 @@ WHERE e.group_id = $user AND e.source = 'message'
         WHERE e.uuid IN r.episodes
             AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN true
                 WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
-                ELSE localdatetime({datetime:r.invalid_at}) >
-                    localdatetime({datetime:coalesce(e.valid_at, e.created_at)})
-                    AND localdatetime({datetime:r.invalid_at}) <= localdatetime()
+                WHEN localdatetime({datetime:r.invalid_at}) > localdatetime() THEN false
+                WHEN localdatetime({datetime:r.invalid_at}) >
+                    localdatetime({datetime:coalesce(e.valid_at, e.created_at)}) THEN true
+                // A later retroactive edit invalidates even the verbatim excerpt.
+                // For legacy episodes require simultaneous creation and expiry.
+                WHEN r.created_at IS NULL OR r.expired_at IS NULL THEN true
+                WHEN e.recall_closed_edges IS NOT NULL THEN NOT r.uuid IN e.recall_closed_edges
+                ELSE localdatetime({datetime:r.expired_at}) <> localdatetime({datetime:r.created_at})
                 END
     }
 // Later turns from legacy transcripts without summaries cannot be used as attributed evidence.
@@ -77,7 +82,8 @@ WITH e, score
 ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid LIMIT $limit
 // Retrieve only closed intervals already historical when originally reported.
 // A later invalidation or correction must never be resurrected as history.
-CALL (e) {
+CALL {
+    WITH e
     UNWIND coalesce(e.entity_edges, []) AS id
     MATCH (a)-[h:RELATES_TO {uuid:id, group_id:$user}]->(b)
     WHERE a.group_id=$user AND b.group_id=$user AND e.uuid IN h.episodes
@@ -88,11 +94,6 @@ CALL (e) {
             AND localdatetime({datetime:h.created_at}) >= localdatetime({datetime:h.invalid_at})
           END
       AND size(h.fact) <= 500
-      AND NOT EXISTS {
-        MATCH (later:Episodic {group_id:$user})
-        WHERE later.uuid <> e.uuid AND h.uuid IN later.entity_edges
-          AND later.created_at > e.created_at
-      }
     WITH h ORDER BY h.invalid_at DESC,h.uuid LIMIT 6
     RETURN collect({fact:h.fact, start:toString(h.valid_at), end:toString(h.invalid_at)}) AS periods
 }

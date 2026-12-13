@@ -95,6 +95,12 @@ def _extract_text(message: ChatMessage) -> str:
 
 def build_search_query(messages: list[ChatMessage], *, include_recent_context: bool = True) -> str:
     """Spend the search budget on the newest user text first."""
+    tail = _recent_turns(messages)
+    user_turns = [words for role, words in tail if role == "user"]
+    return _compose_query(tail, user_turns, include_recent_context)
+
+
+def _recent_turns(messages):
     tail: list[tuple[str, list[str]]] = []
     for msg in reversed(messages):
         if msg.role == "system":
@@ -105,7 +111,10 @@ def build_search_query(messages: list[ChatMessage], *, include_recent_context: b
         if len(tail) >= _QUERY_TAIL_MESSAGES:
             break
 
-    user_turns = [words for role, words in tail if role == "user"]
+    return tail
+
+
+def _compose_query(tail, user_turns, include_recent_context):
     if not user_turns:
         return ""
     latest = user_turns[0]
@@ -132,12 +141,18 @@ def build_search_query(messages: list[ChatMessage], *, include_recent_context: b
     ):
         # Keep the user's earlier subject, never the assistant's hypotheses.
         prior = user_turns[1]
-        anchors = sorted(
-            keywords(" ".join(prior)) - keywords(" ".join(query)), key=lambda x: (-len(x), x)
-        )[:12]
+        missing = keywords(" ".join(prior)) - keywords(" ".join(query))
+        anchors = []
+        for word in prior:
+            matches = keywords(word) & missing
+            if matches:
+                anchors.append(word)
+                missing -= matches
+            if len(anchors) >= 10:
+                break
         if anchors:
             overflow = max(0, len(query) + len(anchors) - _QUERY_WORD_LIMIT)
-            query[24 : 24 + overflow] = anchors
+            query = anchors + query[:24] + query[24 + overflow :]
     text = " ".join(query)
     if len(text) > _QUERY_CHAR_LIMIT:
         half = (_QUERY_CHAR_LIMIT - 1) // 2
@@ -310,7 +325,7 @@ async def retrieve_graph_rag_context(
             results, excerpts = SearchResults(), []
     search_ms = (time.monotonic() - start_search) * 1000
 
-    turns = [_extract_text(msg) for msg in messages[-3:] if msg.role == "user"][-2:]
+    turns = [" ".join(words) for role, words in _recent_turns(messages) if role == "user"][::-1]
     current = turns[-1] if turns else ""
     previous = turns[0] if len(turns) > 1 else ""
     # Closed or superseded facts may only return through attributed episode evidence.
@@ -324,20 +339,18 @@ async def retrieve_graph_rag_context(
 
     active_edges = [e for e in results.edges if active(e)]
     try:
-        focus = focus_memory(compilation, active_edges, included_edge_ids, current, previous)
+        focus = ""
+        if search_graph and longitudinal(current):
+            focus = await asyncio.to_thread(
+                focus_memory, compilation, active_edges, included_edge_ids, current, previous
+            )
     except Exception:
         logger.warning("Could not highlight compiled memory", exc_info=True)
         focus = ""
         stats["focus_error"] = True
     eligible_edges = [edge for edge in active_edges if edge.uuid not in included_edge_ids]
     eligible_nodes = [node for node in results.nodes if node.uuid not in included_node_ids]
-    terms = keywords(episode_query)
-    if len(terms) >= 5:
-        # Preserve semantic-only matches while promoting lexical corroboration.
-        eligible_edges.sort(key=lambda e: len(keywords(e.fact) & terms), reverse=True)
-        eligible_nodes.sort(
-            key=lambda n: len(keywords(n.name + " " + n.summary) & terms), reverse=True
-        )
+    # Preserve Graphiti's reciprocal rank fusion, including semantic-only hits.
     new_edges = eligible_edges[:10]
     new_nodes = eligible_nodes[:10]
     graph_context = build_context_block(new_edges, new_nodes)

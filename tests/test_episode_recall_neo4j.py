@@ -109,21 +109,40 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
             )
             await neo.execute_query(
                 """CREATE (:Episodic {uuid:$id,group_id:$owner,source:'message',created_at:$now,
-                  valid_at:$now,entity_edges:[$owner+'acme'],content:'later invalidation'})""",
+                  valid_at:$now,entity_edges:[$owner+'acme'],content:'mere repetition'})""",
                 id=owner + "later",
                 owner=owner,
                 now=now,
             )
             assert (
                 "Closed historical interval"
-                not in (await recall_episode_excerpts(driver, "Acme despedida", owner))[0]
+                in (await recall_episode_excerpts(driver, "Acme despedida", owner))[0]
             )
-            await neo.execute_query("MATCH (e:Episodic {uuid:$id}) DELETE e", id=owner + "later")
+            await neo.execute_query(
+                "MATCH ()-[h:RELATES_TO {uuid:$id}]->() SET h.expired_at=localdatetime({datetime:$now})",
+                id=owner + "acme",
+                now=now,
+            )
+            assert not await recall_episode_excerpts(driver, "Acme despedida", owner)
+            await neo.execute_query(
+                "MATCH (e:Episodic {uuid:$id}) SET e.recall_closed_edges=[$edge]",
+                id=owner + "past",
+                edge=owner + "acme",
+            )
+            assert (
+                "Closed historical interval"
+                in (await recall_episode_excerpts(driver, "Acme despedida", owner))[0]
+            )
             await neo.execute_query(
                 "MATCH ()-[h:RELATES_TO {uuid:$id}]->() REMOVE h.created_at", id=owner + "acme"
             )
             result = await recall_episode_excerpts(driver, "Acme despedida", owner)
-            assert past_text in result[0] and "Closed historical interval" not in result[0]
+            assert not result
+            await neo.execute_query(
+                "MATCH ()-[h:RELATES_TO {uuid:$id}]->() SET h.created_at=$date",
+                id=owner + "acme",
+                date=new_date,
+            )
             await neo.execute_query(
                 """
                 CREATE (:Episodic {group_id:$owner,source:'text',name:'user_memory_correction',
