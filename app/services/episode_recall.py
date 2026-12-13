@@ -12,7 +12,7 @@ from graphiti_core.search.search_utils import fulltext_query
 
 logger = logging.getLogger(__name__)
 
-EPISODE_SEARCH_TIMEOUT_SECONDS = 1.0
+EPISODE_SEARCH_TIMEOUT_SECONDS = 2.5
 _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
 _MAX_SUMMARY_CHARS = 600
@@ -51,20 +51,22 @@ CALL {
     YIELD node AS correction
     WHERE correction.group_id = $user AND correction.source = 'text'
         AND correction.name IN ['user_memory_correction', 'notion_correction']
-    RETURN max(localdatetime({datetime:correction.created_at})) AS correction_cutoff
+    RETURN max(CASE WHEN correction.created_at IS NULL THEN localdatetime() ELSE localdatetime({datetime:correction.created_at}) END) AS correction_cutoff
 }
 CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
 YIELD node AS e, score
 WHERE e.group_id = $user AND e.source = 'message'
-    AND (correction_cutoff IS NULL OR
-        localdatetime({datetime:coalesce(e.valid_at, e.created_at)}) > correction_cutoff)
+    AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN false
+        ELSE correction_cutoff IS NULL OR
+        localdatetime({datetime:coalesce(e.valid_at, e.created_at)}) > correction_cutoff END
     AND NOT EXISTS {
         UNWIND coalesce(e.entity_edges, []) AS edge_id
         MATCH ()-[r:RELATES_TO {uuid: edge_id, group_id: $user}]->()
         // Graphiti also links the new episode to relationships it invalidated.
         // A relationship already ended when originally reported is historical evidence.
         WHERE e.uuid IN r.episodes
-            AND CASE WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
+            AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN true
+                WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
                 ELSE localdatetime({datetime:r.invalid_at}) >
                     localdatetime({datetime:coalesce(e.valid_at, e.created_at)})
                     AND localdatetime({datetime:r.invalid_at}) <= localdatetime()
@@ -73,7 +75,28 @@ WHERE e.group_id = $user AND e.source = 'message'
 // Later turns from legacy transcripts without summaries cannot be used as attributed evidence.
 WITH e, score
 ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid LIMIT $limit
-RETURN e.group_id AS owner, toString(e.valid_at) AS date,
+// Retrieve only closed intervals already historical when originally reported.
+// A later invalidation or correction must never be resurrected as history.
+CALL (e) {
+    UNWIND coalesce(e.entity_edges, []) AS id
+    MATCH (a)-[h:RELATES_TO {uuid:id, group_id:$user}]->(b)
+    WHERE a.group_id=$user AND b.group_id=$user AND e.uuid IN h.episodes
+      AND CASE WHEN h.valid_at IS NULL OR h.invalid_at IS NULL OR h.created_at IS NULL
+               OR coalesce(e.valid_at,e.created_at) IS NULL THEN false
+          ELSE localdatetime({datetime:h.valid_at}) < localdatetime({datetime:h.invalid_at})
+            AND localdatetime({datetime:h.invalid_at}) <= localdatetime({datetime:coalesce(e.valid_at,e.created_at)})
+            AND localdatetime({datetime:h.created_at}) >= localdatetime({datetime:h.invalid_at})
+          END
+      AND size(h.fact) <= 500
+      AND NOT EXISTS {
+        MATCH (later:Episodic {group_id:$user})
+        WHERE later.uuid <> e.uuid AND h.uuid IN later.entity_edges
+          AND later.created_at > e.created_at
+      }
+    WITH h ORDER BY h.invalid_at DESC,h.uuid LIMIT 6
+    RETURN collect({fact:h.fact, start:toString(h.valid_at), end:toString(h.invalid_at)}) AS periods
+}
+RETURN periods,e.group_id AS owner, toString(coalesce(e.valid_at,e.created_at)) AS date,
     left(e.summary, $max_summary_chars) AS summary,
     [message IN e.recall_user_turns[..$max_turns] | left(message, $max_turn_chars)] AS user_turns,
     CASE WHEN e.recall_user_turns IS NULL
@@ -180,7 +203,9 @@ def _best_passage(turns: list[str], terms: set[str]) -> tuple[str, set[str]]:
     return excerpt, covered
 
 
-async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str) -> list[str]:
+async def recall_episode_excerpts(
+    driver: GraphDriver, query: str, user_id: str, *, stats: dict | None = None
+) -> list[str]:
     query = unicodedata.normalize("NFC", query)
     terms = episode_query_terms(query)
     if not terms:
@@ -215,8 +240,10 @@ async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str)
             routing_="r",
         )
 
+    if stats is not None:
+        stats["episode_candidates"] = len(rows)
     minimum_matches = min(2, len(terms))
-    ranked: dict[str, tuple[int, bool, str, str, str]] = {}
+    ranked: dict[str, tuple[int, bool, str, str, str, str]] = {}
     for row in rows:
         if row["owner"] != user_id:
             continue
@@ -235,11 +262,20 @@ async def recall_episode_excerpts(driver: GraphDriver, query: str, user_id: str)
         if len(covered) >= minimum_matches:
             date = (row["date"] or "unknown date")[:10]
             key = excerpt or summary
-            candidate = (len(covered), bool(summary), date, summary, excerpt)
+            history = ""
+            for period in row.get("periods") or []:
+                if len(episode_query_terms(period["fact"]) & terms) >= minimum_matches:
+                    history = (
+                        f"Closed historical interval {period['start'][:10]} to {period['end'][:10]} "
+                        f"(not current): {json.dumps(period['fact'], ensure_ascii=False)}"
+                    )
+                    break
+            candidate = (len(covered), bool(summary), date, summary, excerpt, history)
             existing = ranked.get(key)
             if existing is None or candidate[:3] > existing[:3]:
                 ranked[key] = candidate
     best = sorted(ranked.values(), key=lambda item: item[:3], reverse=True)[:_MAX_EXCERPTS]
     return [
-        _format_recalled_episode(date, summary, excerpt) for _, _, date, summary, excerpt in best
+        _format_recalled_episode(date, summary, excerpt) + ("\n" + history if history else "")
+        for _, _, date, summary, excerpt, history in best
     ]

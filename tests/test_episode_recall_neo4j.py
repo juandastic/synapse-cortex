@@ -78,11 +78,14 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
                 """
                 UNWIND $relations AS edge
                 CREATE (:Entity {group_id: $owner})-[:RELATES_TO {uuid: $owner + edge[0],
+                    created_at: $now, valid_at: $start, fact: 'Acme y la despedida',
                     group_id: $owner, episodes: [$owner + edge[1]], invalid_at: edge[2],
                     expired_at: edge[3]}]->(:Entity {group_id: $owner})
                 """,
                 owner=owner,
                 relations=relations,
+                now=new_date,
+                start=old_date - timedelta(days=100),
             )
 
             assert not await recall_episode_excerpts(driver, "Bogotá y el trancón", owner)
@@ -96,5 +99,38 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkey
                 excerpts = await recall_episode_excerpts(driver, query, owner)
                 assert len(excerpts) == 1
                 assert expected in excerpts[0]
+                assert ("Closed historical interval" in excerpts[0]) == ("Acme" in query)
+            await neo.execute_query(
+                "MATCH (e:Episodic {uuid:$id}) REMOVE e.valid_at", id=owner + "past"
+            )
+            assert (
+                "Closed historical interval"
+                in (await recall_episode_excerpts(driver, "Acme despedida", owner))[0]
+            )
+            await neo.execute_query(
+                """CREATE (:Episodic {uuid:$id,group_id:$owner,source:'message',created_at:$now,
+                  valid_at:$now,entity_edges:[$owner+'acme'],content:'later invalidation'})""",
+                id=owner + "later",
+                owner=owner,
+                now=now,
+            )
+            assert (
+                "Closed historical interval"
+                not in (await recall_episode_excerpts(driver, "Acme despedida", owner))[0]
+            )
+            await neo.execute_query("MATCH (e:Episodic {uuid:$id}) DELETE e", id=owner + "later")
+            await neo.execute_query(
+                "MATCH ()-[h:RELATES_TO {uuid:$id}]->() REMOVE h.created_at", id=owner + "acme"
+            )
+            result = await recall_episode_excerpts(driver, "Acme despedida", owner)
+            assert past_text in result[0] and "Closed historical interval" not in result[0]
+            await neo.execute_query(
+                """
+                CREATE (:Episodic {group_id:$owner,source:'text',name:'user_memory_correction',
+                created_at:$now,content:'correction'})""",
+                owner=owner,
+                now=now,
+            )
+            assert not await recall_episode_excerpts(driver, "Acme y la despedida", owner)
         finally:
             await neo.execute_query("MATCH (n {group_id: $owner}) DETACH DELETE n", owner=owner)

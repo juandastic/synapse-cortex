@@ -366,6 +366,8 @@ async def test_chat_retrieves_episode_without_graph_edges(mode, monkeypatch):
 
 
 async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr("app.services.graph_rag.capture_span", capture)
     monkeypatch.setattr("app.services.episode_recall.EPISODE_SEARCH_TIMEOUT_SECONDS", 0.01)
     driver = episode_driver()
     cancelled = asyncio.Event()
@@ -389,6 +391,7 @@ async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):
     request = chat_request()
     outcome = await maybe_run_graph_rag(request, graph)
     assert cancelled.is_set()
+    assert capture.call_args.kwargs["properties"]["episode_status"] == "timeout"
     assert outcome.enabled
     assert "hiking" in request.system_instruction
 
@@ -496,3 +499,128 @@ async def test_episode_recall_uses_summary_for_legacy_multiturn_episode_and_boun
     assert "Unattributed turn" not in excerpts[0]
     assert "\n" not in excerpts[0]
     assert len(excerpts[0]) <= 700
+
+
+async def test_chronology_distinguishes_end_clearance_and_later_event(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr("app.services.graph_rag.capture_span", capture)
+    graph = SimpleNamespace(
+        driver=episode_driver(), search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[]))
+    )
+    request = chat_request(
+        compilation="""Tratamiento y recuperación
+- [episodio 2026-12-09] Dejó el tratamiento. [desde 2026-08-12]
+- [registro 2026-08-25] El tratamiento abandonó el cuerpo el 21 de agosto. [desde 2026-08-21]
+Cirugía
+- [episodio 2026-12-11] La cirugía tuvo lugar el 2 de septiembre. [desde 2026-09-02]
+""",
+        messages=[
+            ChatMessage(role="user", content="Mi recuperación sigue lenta después de la cirugía")
+        ],
+    )
+    await maybe_run_graph_rag(request, graph)
+    for date in ("2026-08-12", "2026-08-21", "2026-09-02"):
+        assert date in request.system_instruction
+    stats = capture.call_args.kwargs["properties"]
+    assert stats["episode_status"] == "empty"
+    assert stats["focused_records"] == 3
+
+
+async def test_progress_survives_dedup_and_rejects_expired_hit():
+    graph = SimpleNamespace(
+        driver=episode_driver(),
+        search_=AsyncMock(
+            return_value=SimpleNamespace(
+                edges=[
+                    SimpleNamespace(
+                        uuid="known-edge",
+                        fact="La evolución de la escritura es lenta pero constante.",
+                        valid_at=None,
+                    ),
+                    SimpleNamespace(uuid="obsolete", fact="Escritura obsoleta", expired_at=True),
+                ],
+                nodes=[],
+            )
+        ),
+    )
+    request = chat_request(
+        messages=[
+            ChatMessage(role="user", content="¿Cómo va mi escritura después de tantos meses?")
+        ]
+    )
+    await maybe_run_graph_rag(request, graph)
+    assert "lenta pero constante" in request.system_instruction
+    assert "obsoleta" not in request.system_instruction
+
+
+def test_longitudinal_question_retains_middle_and_previous_user_anchor():
+    messages = [
+        ChatMessage(role="user", content="Mi rehabilitación sigue pendiente"),
+        ChatMessage(role="assistant", content="Especulación"),
+        ChatMessage(
+            role="user",
+            content="durante meses "
+            + "primero " * 65
+            + "escritura "
+            + "tercero " * 65
+            + "¿cómo sigo?",
+        ),
+    ]
+    query = build_search_query(messages)
+    assert "rehabilitacion" in query and "escritura" in query
+    assert "Especulación" not in query and len(query.split()) <= 96
+
+
+async def test_same_excerpt_does_not_attach_history_from_a_different_episode():
+    fresh = saved_episode(user_turns=["Acme trabajo contrato"], date="2026-12-01")
+    older = {
+        **fresh,
+        "date": "2026-10-01",
+        "periods": [{"fact": "Acme trabajo anterior", "start": "2026-01-01", "end": "2026-03-02"}],
+    }
+    for rows in ([fresh, older], [older, fresh]):
+        excerpts = await recall_episode_excerpts(
+            episode_driver(rows), "Acme trabajo contrato", "owner"
+        )
+        assert len(excerpts) == 1
+        assert "2026-12-01" in excerpts[0] and "anterior" not in excerpts[0]
+
+
+async def test_episode_failure_is_distinguishable_from_empty_results(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr("app.services.graph_rag.capture_span", capture)
+    driver = episode_driver()
+    driver.execute_query.side_effect = RuntimeError("unavailable")
+    graph = SimpleNamespace(
+        driver=driver, search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[]))
+    )
+    await maybe_run_graph_rag(chat_request(), graph)
+    props = capture.call_args.kwargs["properties"]
+    assert props["episode_status"] == "error" and props["episode_ms"] >= 0
+
+
+async def test_closed_metadata_cannot_outrank_current_employment():
+    req = chat_request(
+        compilation="""Trabajo
+- [registro 2026-12-01] Dejó Acme y ahora trabaja en Zenit [desde 2026-11-28]
+- [registro 2026-12-02] Trabajó en Globex [desde 2020-01-01] [hasta 2022-05-01]""",
+        messages=[
+            ChatMessage(role="user", content="¿Cómo ha cambiado mi trabajo durante estos meses?")
+        ],
+    )
+    await maybe_run_graph_rag(
+        req,
+        SimpleNamespace(
+            driver=episode_driver(),
+            search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[])),
+        ),
+    )
+    assert "Zenit" in req.system_instruction and "Globex" not in req.system_instruction
+
+
+def test_previous_anchors_cannot_trigger_episode_recall():
+    messages = [
+        ChatMessage(role="user", content="Rehabilitación deportiva"),
+        ChatMessage(role="user", content="¿Cómo va mi escritura durante todos estos meses?"),
+    ]
+    assert "rehabilitacion" not in build_search_query(messages, include_recent_context=False)
