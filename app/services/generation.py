@@ -104,13 +104,15 @@ def _spawn_background(coro) -> None:
 
 _TURN_GUIDANCE = (
     "[Synapse — response guidance] Follow the person's intent and requested depth. "
-    "Use earlier context only where it illuminates what matters now. "
-    "For a personal discovery, notice what made it meaningful or hard won. "
-    "Explore a specific contrast, image or idea in their words and offer a grounded new perspective. "
-    "If they invite exploration, follow a genuinely open thread with a focused question. "
-    "Respect requests for brevity or simply being heard. "
-    "Don't assume a trajectory or a physical cause. Never declare a symptom safe or dangerous "
-    "from this exchange."
+    "Use earlier context only when it helps. Respect requests for brevity or simply being heard. "
+    "When someone shares a personal discovery in detail, take it as an invitation to think together "
+    "even without an explicit question. Notice what mattered or took effort. Go beyond a recap: "
+    "develop one fresh connection grounded in their account. Then ask one specific, open question "
+    "about a genuinely open thread, such as a phrase or image they chose. Let them supply its meaning. "
+    "Skip the question for practical tasks, when the person wants closure, or when nothing is open. "
+    "Keep bodily descriptions in the person's terms. Do not explain a change by medication, "
+    "withdrawal or another physical cause without independent evidence. Never infer that a process "
+    "has ended, that a symptom is normal or safe, or that a trajectory is established from a report."
 )
 
 

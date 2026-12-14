@@ -298,6 +298,9 @@ async def test_latest_retrieval_goes_beside_latest_message_without_mutating_hist
     guidance = contents[-1].parts[-1].text
     assert "requested depth" in guidance and "genuinely open thread" in guidance
     assert "simply being heard" in guidance and "physical cause" in guidance
+    assert "even without an explicit question" in guidance
+    assert "Skip the question for practical tasks" in guidance
+    assert "without independent evidence" in guidance
     assert "warm, simple and brief" not in guidance
     assert "into the opening" not in guidance
     assert sum("response guidance" in part.text for msg in contents for part in msg.parts) == 1
