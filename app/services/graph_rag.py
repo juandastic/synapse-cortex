@@ -304,6 +304,7 @@ async def retrieve_graph_rag_context(
     current = turns[-1] if turns else ""
     previous = turns[-2] if len(turns) > 1 else ""
     name = subject(turns)
+    explicit = subject([current])
     stats = {}
     connections = ""
     start_search = time.monotonic()
@@ -337,7 +338,7 @@ async def retrieve_graph_rag_context(
             elif isinstance(excerpts, BaseException):
                 raise excerpts
             if timeline:
-                if name:
+                if explicit:
                     # Retain attributed semantic evidence for this person even without
                     # shared topic words. Drop unrelated passages about other people.
                     matching = [
@@ -369,7 +370,7 @@ async def retrieve_graph_rag_context(
         # Graphiti sets expired_at immediately even for a scheduled future end.
         return end > now if end is not None else not getattr(edge, "expired_at", None)
 
-    scoped = name if timeline else ""
+    scoped = explicit if timeline else ""
     active_edges = [e for e in results.edges if active(e) and mentions(e.fact, scoped)]
     try:
         focus = ""

@@ -55,7 +55,10 @@ async def test_subject_timeline_reaches_model_without_exact_word_match(index):
         ),
         search_=AsyncMock(
             return_value=SimpleNamespace(
-                edges=[SimpleNamespace(uuid="old", fact="Otro paciente")], nodes=[]
+                edges=[
+                    SimpleNamespace(uuid="old", name="RELATED", valid_at=None, fact="Otro paciente")
+                ],
+                nodes=[],
             )
         ),
     )
@@ -74,7 +77,9 @@ async def test_subject_timeline_reaches_model_without_exact_word_match(index):
         and "ileítis" in out
         and out.index("de viaje") < out.index("hospitalizada")
     )
-    assert "privada" not in out and "Otro paciente" not in out
+    assert "privada" not in out
+    # Inherited names add a timeline without hiding independent semantic hits.
+    assert ("Otro paciente" in out) == (index > 1)
 
 
 async def test_read_only_documents_and_do_not_persist_bytes():
@@ -109,3 +114,35 @@ async def test_reminder_retries_with_previous_topic():
     assert "Fractura" in result
     assert "fractura" in driver.execute_query.await_args.kwargs["terms"]
     assert not await recall_case(driver, "owner", ["¿Recuerdas el informe?"], "", {})
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        "Todo está bien, gracias",
+        "There is something",
+        "This is my plan",
+        "What was the result?",
+        "Quien tiene la razón",
+        "Nadie tiene idea",
+        "Vengo de Bogotá",
+        "voy para Navidad",
+        "viajo a Lisboa",
+        "mañana tiene clase",
+    ],
+)
+def test_common_words_are_not_people(turn):
+    assert not subject([turn])
+
+
+def test_first_person_resets_carried_subject():
+    assert subject(["Pedro tiene fiebre", "A mí me duele la cabeza"]) == ""
+    assert subject(["Pedro tiene fiebre", "¿Ella sigue igual?", "Ahora yo tengo tos"]) == ""
+
+
+async def test_camera_heic_is_read_as_document():
+    data = base64.b64encode(b"\x00\x00\x00(ftypheic").decode()
+    generate = AsyncMock(return_value=SimpleNamespace(text="Documento de prueba"))
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    assert await extract_documents(client, [data]) == ["Documento de prueba"]
+    assert generate.await_args.kwargs["contents"][1].inline_data.mime_type == "image/heic"

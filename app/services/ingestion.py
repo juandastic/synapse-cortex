@@ -490,7 +490,7 @@ class IngestionService:
                 MATCH (e:Episodic {uuid: $uuid, group_id: $user_id})
                 SET e.summary = coalesce($summary, e.summary),
                     e.recall_user_turns = $user_turns,
-                    e.recall_closed_edges = $closed_edges, e.attachment_evidence=$documents
+                    e.recall_closed_edges = $closed_edges, e.attachment_evidence=CASE WHEN size($documents)>0 THEN $documents ELSE coalesce(e.attachment_evidence,[]) END
                 """,
                 uuid=episode_uuid,
                 user_id=user_id,

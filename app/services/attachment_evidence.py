@@ -1,5 +1,6 @@
 """Extract printed evidence without turning model interpretations into user statements."""
 
+import asyncio
 import base64
 import logging
 import re
@@ -25,7 +26,8 @@ def clean_text(text):
 
 async def extract_documents(client, images):
     notes = []
-    for encoded in images:
+
+    async def extract(encoded):
         try:
             data = base64.b64decode(encoded, validate=True)
             if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -34,16 +36,21 @@ async def extract_documents(client, images):
                 mime = "image/jpeg"
             elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
                 mime = "image/webp"
+            elif data[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1"):
+                mime = "image/heic"
             else:
-                continue
-            response = await client.aio.models.generate_content(
-                model="gemini-4-hydrogen",
-                contents=[_PROMPT, types.Part.from_bytes(data=data, mime_type=mime)],
-                config=types.GenerateContentConfig(temperature=0),
-            )
-            text = clean_text(response.text)
-            if text and text not in notes:
-                notes.append(text)
+                return None
+            async with asyncio.timeout(90):
+                response = await client.aio.models.generate_content(
+                    model="gemini-4-hydrogen",
+                    contents=[_PROMPT, types.Part.from_bytes(data=data, mime_type=mime)],
+                    config=types.GenerateContentConfig(temperature=0),
+                )
+            return clean_text(response.text)
         except Exception:
             logger.warning("Document extraction failed; retaining conversation text")
+
+    for i in range(0, len(images), 4):
+        batch = await asyncio.gather(*(extract(item) for item in images[i : i + 4]))
+        notes.extend(text for text in batch if text and text not in notes)
     return notes

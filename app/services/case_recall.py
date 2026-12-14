@@ -11,10 +11,9 @@ _NAME = re.compile(
 )
 _START = re.compile(
     r"^([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,})\s+(?:tiene|está|estaba|tuvo|sigue|volvió|me dijo|is|was|has)\b",
-    re.I,
 )
 _RESET = re.compile(
-    r"\b(cambiando de tema|otra cosa|otro tema|ahora yo|en mi caso|para m[ií]|mi propio|new topic|about me)\b",
+    r"\b(cambiando de tema|otra cosa|otro tema|ahora yo|a m[ií]|yo (?:tengo|estoy|siento)|me duele|mi (?:salud|trabajo|caso)|en mi caso|para m[ií]|mi propio|new topic|about me)\b",
     re.I,
 )
 _REMINDER = re.compile(
@@ -40,13 +39,25 @@ _STOP = {
     "ese",
     "esa",
     "dios",
-}
+} | set(
+    """todo todos todas alguien nadie ninguno ninguna algo nada este esas esos ellos ellas
+nosotros usted ustedes quién quien qué cuál cual cuáles cómo como cuando cuándo dónde donde
+también tampoco ahora mañana this that there these those someone everyone nobody nothing
+what who where which why when how she they you here everything bogotá medellín navidad
+colombia españa méxico madrid cali diciembre enero febrero marzo abril mayo junio julio agosto
+septiembre octubre noviembre""".split()
+)
+_TRAVEL = re.compile(
+    r"\b(?:vengo|viajo|viajé|regreso|volví|llegué|voy|salgo|vuelo)\s+(?:de|para|a)\s+$", re.I
+)
 
 
 def subject(turns):
     # User-authored text only. Stop on a topic reset or ambiguous speakers.
     for turn in reversed(turns[-5:]):
-        names = _NAME.findall(turn) + _START.findall(turn)
+        names = [
+            m[1] for m in _NAME.finditer(turn) if not _TRAVEL.search(turn[: m.start(1)])
+        ] + _START.findall(turn.strip("¿¡ "))
         candidates = {n.lower() for n in names if n.lower() not in _STOP}
         if candidates:
             return next(iter(candidates)) if len(candidates) == 1 else ""
