@@ -365,20 +365,54 @@ async def test_chat_retrieves_episode_without_graph_edges(mode, monkeypatch):
     assert request.compilation == "Already compiled memories"
 
 
-async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):
+async def test_slow_episode_reaches_prompt_after_fast_graph_search(monkeypatch):
     capture = Mock()
     monkeypatch.setattr("app.services.graph_rag.capture_span", capture)
-    monkeypatch.setattr("app.services.episode_recall.EPISODE_SEARCH_TIMEOUT_SECONDS", 0.01)
     driver = episode_driver()
+
+    async def slow_search(*args, **kwargs):
+        await asyncio.sleep(1.6)
+        return [saved_episode(user_turns=["My hiking hobby started in Vermont."])], None, None
+
+    driver.execute_query.side_effect = slow_search
+    graph = SimpleNamespace(
+        driver=driver, search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[]))
+    )
+    req = chat_request(messages=[ChatMessage(role="user", content="Tell me about my hiking hobby")])
+    await maybe_run_graph_rag(req, graph)
+    assert "Vermont" in req.system_instruction
+    assert capture.call_args.kwargs["properties"]["episode_status"] == "found"
+
+
+async def test_request_cancellation_stops_episode_query():
+    driver = episode_driver()
+    started = asyncio.Event()
     cancelled = asyncio.Event()
 
-    async def slow_episode_search(*args, **kwargs):
+    async def blocked(*args, **kwargs):
+        started.set()
         try:
             await asyncio.Event().wait()
         finally:
             cancelled.set()
 
-    driver.execute_query.side_effect = slow_episode_search
+    driver.execute_query.side_effect = blocked
+    graph = SimpleNamespace(
+        driver=driver, search_=AsyncMock(return_value=SimpleNamespace(edges=[], nodes=[]))
+    )
+    task = asyncio.create_task(maybe_run_graph_rag(chat_request(), graph))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set()
+
+
+async def test_driver_timeout_keeps_fast_graph_results(monkeypatch):
+    capture = Mock()
+    monkeypatch.setattr("app.services.graph_rag.capture_span", capture)
+    driver = episode_driver()
+    driver.execute_query.side_effect = TimeoutError("driver timeout")
     graph = SimpleNamespace(
         driver=driver,
         search_=AsyncMock(
@@ -390,7 +424,6 @@ async def test_episode_timeout_keeps_fast_graph_results(monkeypatch):
     )
     request = chat_request()
     outcome = await maybe_run_graph_rag(request, graph)
-    assert cancelled.is_set()
     assert capture.call_args.kwargs["properties"]["episode_status"] == "timeout"
     assert outcome.enabled
     assert "hiking" in request.system_instruction

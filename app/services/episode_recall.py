@@ -1,6 +1,5 @@
 """Read bounded, attributed conversation excerpts from the existing Neo4j episode index."""
 
-import asyncio
 import json
 import logging
 import re
@@ -12,7 +11,6 @@ from graphiti_core.search.search_utils import fulltext_query
 
 logger = logging.getLogger(__name__)
 
-EPISODE_SEARCH_TIMEOUT_SECONDS = 1.5
 _MAX_USER_TURNS = 24
 _MAX_TURN_CHARS = 1200
 _MAX_SUMMARY_CHARS = 600
@@ -226,20 +224,21 @@ async def recall_episode_excerpts(
     lexical_terms = " OR ".join(sorted(variants))
     scope = fulltext_query("message", [user_id], driver)
     text_scope = fulltext_query("text", [user_id], driver)
-    async with asyncio.timeout(EPISODE_SEARCH_TIMEOUT_SECONDS):
-        rows, _, _ = await driver.execute_query(
-            _EPISODE_SEARCH,
-            query=f"({scope}) AND source:message AND content:({lexical_terms})",
-            correction_query=f"({text_scope}) AND source:text",
-            user=user_id,
-            scan_limit=_CANDIDATE_SCAN_LIMIT,
-            limit=_EPISODE_CANDIDATES,
-            max_turns=_MAX_USER_TURNS,
-            max_turn_chars=_MAX_TURN_CHARS,
-            max_summary_chars=_MAX_SUMMARY_FETCH_CHARS,
-            legacy_chars=_MAX_LEGACY_CHARS,
-            routing_="r",
-        )
+    # Wait for evidence even when the graph search finishes first. Caller
+    # cancellation and driver errors still propagate to the retrieval layer.
+    rows, _, _ = await driver.execute_query(
+        _EPISODE_SEARCH,
+        query=f"({scope}) AND source:message AND content:({lexical_terms})",
+        correction_query=f"({text_scope}) AND source:text",
+        user=user_id,
+        scan_limit=_CANDIDATE_SCAN_LIMIT,
+        limit=_EPISODE_CANDIDATES,
+        max_turns=_MAX_USER_TURNS,
+        max_turn_chars=_MAX_TURN_CHARS,
+        max_summary_chars=_MAX_SUMMARY_FETCH_CHARS,
+        legacy_chars=_MAX_LEGACY_CHARS,
+        routing_="r",
+    )
 
     if stats is not None:
         stats["episode_candidates"] = len(rows)

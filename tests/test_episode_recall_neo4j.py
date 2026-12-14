@@ -20,8 +20,7 @@ def no_external_network():
     """This module connects only to the explicitly configured loopback database."""
 
 
-async def test_recall_keeps_updates_and_historical_facts_with_real_cypher(monkeypatch):
-    monkeypatch.setattr("app.services.episode_recall.EPISODE_SEARCH_TIMEOUT_SECONDS", 5.0)
+async def test_recall_keeps_updates_and_historical_facts_with_real_cypher():
     owner = uuid4().hex
     now = datetime.now(UTC)
     old_date = now - timedelta(days=10)
