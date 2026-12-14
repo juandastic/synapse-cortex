@@ -276,3 +276,37 @@ async def test_backfill_scope_preview_and_idempotence():
             await neo.execute_query(
                 "MATCH (e:Episodic {group_id:$owner}) DETACH DELETE e", owner=owner
             )
+
+
+async def test_existing_index_gets_missing_document_and_matches_accents():
+    from unittest.mock import AsyncMock
+
+    from app.scripts.backfill_evidence import backfill
+    from app.services.case_recall import recall_case
+
+    owner = uuid4().hex
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{_PORT}", auth=None) as neo:
+        graph = SimpleNamespace(
+            driver=neo, embedder=SimpleNamespace(create=AsyncMock(return_value=[0.5, 0.6]))
+        )
+        item = dict(owner=owner, name="session_a", id=owner, documents=["TOMOGRAFIA ILEITIS"])
+        try:
+            await neo.execute_query(
+                """CREATE (:Episodic {group_id:$owner,name:'session_a',uuid:$owner,source:'message',created_at:datetime(),summary:'María fue al hospital',continuity_v1:[0.3,0.4],recall_user_turns:['Viaje anterior'],continuity_quotes:['Viaje anterior'],continuity_kinds:['experience']})
+            CREATE (:Entity {group_id:$owner,name:'María'})""",
+                owner=owner,
+            )
+            assert await backfill(graph, owner, dict(item, documents=[]), True) == "skipped"
+            assert await backfill(graph, owner, item, True) == "updated"
+            assert await backfill(graph, owner, item, True) == "skipped"
+            graph.embedder.create.assert_awaited_once_with(
+                "Viaje anterior\nMaría fue al hospital\nTOMOGRAFIA ILEITIS"
+            )
+            for query in (
+                "Informe de Maria",
+                "Maria tiene dudas",
+                "¿Recuerdas la tomografía por ileítis?",
+            ):
+                assert "TOMOGRAFIA" in await recall_case(neo, owner, [query], None, {})
+        finally:
+            await neo.execute_query("MATCH (n {group_id:$owner}) DETACH DELETE n", owner=owner)

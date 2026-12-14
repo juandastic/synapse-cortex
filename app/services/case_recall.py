@@ -2,6 +2,7 @@
 
 import json
 import re
+import unicodedata
 
 from app.services.continuity import _CORRECTION
 from app.services.episode_recall import ELIGIBLE_EPISODE, episode_query_terms
@@ -65,6 +66,16 @@ def subject(turns):
     return ""
 
 
+def fold(value):
+    # Keep ñ distinct. Match stress accents and diaeresis in either direction.
+    return unicodedata.normalize("NFD", value.lower()).replace("\u0301", "").replace("\u0308", "")
+
+
+def _fold_expression(field):
+    # Only internal field expressions, never interpolate user input.
+    return f"replace(replace(normalize(toLower({field}), NFD), '\u0301',''),'\u0308','')"
+
+
 async def resolve_subject(driver, user, turns):
     # A capitalized sentence opener alone is not a name. Require an exact
     # independent entity in this account before it can displace a prior subject.
@@ -79,9 +90,11 @@ async def resolve_subject(driver, user, turns):
         if first and first[1].lower() not in _STOP:
             candidate = first[1].lower()
             rows, _, _ = await driver.execute_query(
-                "MATCH (n:Entity {group_id:$user}) WHERE toLower(n.name)=$candidate RETURN n.group_id AS owner LIMIT 1",
+                "MATCH (n:Entity {group_id:$user}) WHERE "
+                + _fold_expression("n.name")
+                + "=$candidate RETURN n.group_id AS owner LIMIT 1",
                 user=user,
-                candidate=candidate,
+                candidate=fold(candidate),
                 routing_="r",
             )
             if rows and rows[0]["owner"] == user:
@@ -90,7 +103,10 @@ async def resolve_subject(driver, user, turns):
 
 
 def mentions(text, name):
-    return not name or re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", text, re.I) is not None
+    return (
+        not name
+        or re.search(r"(?<!\w)" + re.escape(fold(name)) + r"(?!\w)", fold(text), re.I) is not None
+    )
 
 
 # Search in episode evidence, not just edges. Allow an exact subject or document
@@ -112,7 +128,7 @@ RETURN e.group_id AS owner, e.uuid AS id, left(toString(coalesce(e.valid_at,e.cr
  left(e.summary,700) AS digest, e.recall_user_turns AS turns, e.attachment_evidence AS docs
 ORDER BY e.created_at DESC
 """
-)
+).replace("toLower(t)", _fold_expression("t"))
 
 
 async def recall_case(driver, user, turns, name, stats):
@@ -131,7 +147,7 @@ async def recall_case(driver, user, turns, name, stats):
     ):
         current = turns[-2][-700:] + " " + current
     # Include explicit document references even if the user never named a person.
-    terms = {w.lower() for w in re.findall(r"[^\W\d_]{5,}", current) if episode_query_terms(w)}
+    terms = {fold(w) for w in re.findall(r"[^\W\d_]{5,}", current) if episode_query_terms(w)}
     if (
         not name
         and not reminder
@@ -145,7 +161,7 @@ async def recall_case(driver, user, turns, name, stats):
     stats["case_subject"] = bool(name)
     stats["case_reminder"] = reminder
     rows, _, _ = await driver.execute_query(
-        _QUERY, user=user, subject=name, terms=sorted(terms)[:32], routing_="r"
+        _QUERY, user=user, subject=fold(name), terms=sorted(terms)[:32], routing_="r"
     )
     ranked = []
     query_terms = episode_query_terms(current)

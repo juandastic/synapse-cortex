@@ -94,7 +94,18 @@ class EpisodeSummary(BaseModel):
 class IngestionService:
     """Service for processing chat sessions into the knowledge graph."""
 
-    def __init__(self, graphiti: Graphiti, model: str, hydration_changed=None, *, vision=None):
+    def __init__(
+        self,
+        graphiti: Graphiti,
+        model: str,
+        hydration_changed=None,
+        *,
+        vision=None,
+        vision_primary=None,
+        vision_failover=None,
+    ):
+        self.vision_primary = vision_primary
+        self.vision_failover = vision_failover
         self.vision = vision
         self.graphiti = graphiti
         self.model = model
@@ -395,7 +406,10 @@ class IngestionService:
         documents = []
         if self.vision is not None:
             documents = await extract_documents(
-                self.vision, [img for msg in messages if msg.role == "user" for img in msg.images]
+                self.vision,
+                [img for msg in messages if msg.role == "user" for img in msg.images],
+                primary=self.vision_primary,
+                failover=self.vision_failover,
             )
         turns = bounded_user_turns([msg.content for msg in messages if msg.role == "user"])
         try:

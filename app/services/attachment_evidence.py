@@ -7,6 +7,8 @@ import re
 
 from google.genai import types
 
+from app.core.gemini_failover import extract_genai_status_code, is_primary_fallback_error
+
 logger = logging.getLogger(__name__)
 _PROMPT = """Transcribe only visible, relevant document text from this image. Return the document
 type and brief verbatim findings or conclusions, including uncertainty and negation, in the
@@ -24,7 +26,7 @@ def clean_text(text):
     return re.sub(r"\S+@\S+|(?<!\d)\d{7,}(?!\d)", "[redacted]", text)
 
 
-async def extract_documents(client, images):
+async def extract_documents(client, images, *, primary=None, failover=None):
     notes = []
 
     async def extract(encoded):
@@ -40,15 +42,38 @@ async def extract_documents(client, images):
                 mime = "image/heic"
             else:
                 return None
-            async with asyncio.timeout(90):
-                response = await client.aio.models.generate_content(
-                    model="gemini-4-hydrogen",
-                    contents=[_PROMPT, types.Part.from_bytes(data=data, mime_type=mime)],
-                    config=types.GenerateContentConfig(temperature=0),
-                )
-            return clean_text(response.text)
-        except Exception:
-            logger.warning("Document extraction failed; retaining conversation text")
+
+            async def read(backend):
+                async with asyncio.timeout(90):
+                    response = await backend.aio.models.generate_content(
+                        model="gemini-4-hydrogen",
+                        contents=[_PROMPT, types.Part.from_bytes(data=data, mime_type=mime)],
+                        config=types.GenerateContentConfig(temperature=0),
+                    )
+                    return clean_text(response.text)
+
+            if primary is not None and (failover is None or failover.primary_available()):
+                try:
+                    return await read(primary)
+                except Exception as exc:
+                    retry, cooldown = is_primary_fallback_error(exc)
+                    if not retry and not isinstance(exc, TimeoutError):
+                        raise
+                    status = extract_genai_status_code(exc)
+                    logger.warning(
+                        "Document primary failed (%s, %s), retrying on fallback",
+                        type(exc).__name__,
+                        status,
+                    )
+                    if cooldown and failover is not None:
+                        failover.mark_primary_exhausted(f"Document service HTTP {status}")
+            return await read(client)
+        except Exception as exc:
+            logger.warning(
+                "Document extraction failed (%s, %s), retaining text",
+                type(exc).__name__,
+                extract_genai_status_code(exc),
+            )
 
     for i in range(0, len(images), 4):
         batch = await asyncio.gather(*(extract(item) for item in images[i : i + 4]))

@@ -183,3 +183,34 @@ async def test_verified_initial_name_can_switch_person():
         == "pedro"
     )
     assert driver.execute_query.await_args.kwargs["user"] == "owner"
+
+
+@pytest.mark.parametrize("status", [402, 403, 404, 429, 503, None])
+async def test_document_fallback_and_cooldown(status):
+    from app.core.gemini_failover import GeminiBackendFailover
+
+    exc = RuntimeError("quota") if status else TimeoutError()
+    exc.code = status
+    primary = AsyncMock(side_effect=exc)
+    backup = AsyncMock(return_value=SimpleNamespace(text="Informe recuperado"))
+
+    def backend(call):
+        return SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=call)))
+
+    state = GeminiBackendFailover()
+    data = base64.b64encode(b"\xff\xd8\xffimage").decode()
+    for _ in range(2):
+        assert await extract_documents(
+            backend(backup), [data], primary=backend(primary), failover=state
+        ) == ["Informe recuperado"]
+    assert backup.await_count == 2
+    assert primary.await_count == (1 if status in {402, 403, 429} else 2)
+
+
+def test_manifest_deduplication_and_conflicts():
+    from app.scripts.backfill_evidence import unique_entries
+
+    entry = {"id": "1", "owner": "a"}
+    assert unique_entries([entry, entry]) == [entry]
+    with pytest.raises(ValueError):
+        unique_entries([entry, dict(entry, owner="b")])
