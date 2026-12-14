@@ -89,7 +89,7 @@ async def test_episode_preserves_user_details_and_limits_assistant_noise(ingest_
     assert "verbose " * 100 not in args["episode_body"]
     assert args["episode_body"].endswith("...")
     service._store_episode_evidence.assert_awaited_once_with(
-        "episode", "owner", None, [long_user.strip()], ["past"]
+        "episode", "owner", None, [long_user.strip()], ["past"], []
     )
     job = get_job(ingest_request.jobId)
     assert job.status == "completed"
@@ -135,7 +135,7 @@ async def test_summary_timeout_still_enqueues_and_completes_committed_ingestion(
     await service._process_background(ingest_request.jobId, ingest_request)
     assert get_job(ingest_request.jobId).status == "completed"
     service._store_episode_evidence.assert_awaited_once_with(
-        "episode", "owner", None, ["I live in Bogota"], []
+        "episode", "owner", None, ["I live in Bogota"], [], []
     )
     changed.assert_awaited_once_with("owner")
 

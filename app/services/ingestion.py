@@ -32,6 +32,7 @@ from app.schemas.models import (
     IngestMessage,
     IngestRequest,
 )
+from app.services.attachment_evidence import extract_documents
 from app.services.continuity import index_episode
 from app.services.episode_recall import bounded_user_turns
 from app.services.job_store import complete_job, create_job, fail_job, get_job
@@ -93,7 +94,8 @@ class EpisodeSummary(BaseModel):
 class IngestionService:
     """Service for processing chat sessions into the knowledge graph."""
 
-    def __init__(self, graphiti: Graphiti, model: str, hydration_changed=None):
+    def __init__(self, graphiti: Graphiti, model: str, hydration_changed=None, *, vision=None):
+        self.vision = vision
         self.graphiti = graphiti
         self.model = model
         self.hydration_changed = hydration_changed
@@ -390,6 +392,11 @@ class IngestionService:
                 "Optional episode summary failed; graph ingestion committed",
                 exc_info=True,
             )
+        documents = []
+        if self.vision is not None:
+            documents = await extract_documents(
+                self.vision, [img for msg in messages if msg.role == "user" for img in msg.images]
+            )
         turns = bounded_user_turns([msg.content for msg in messages if msg.role == "user"])
         try:
             await asyncio.wait_for(
@@ -399,6 +406,7 @@ class IngestionService:
                     summary,
                     turns,
                     closed_edges,
+                    documents,
                 ),
                 timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
             )
@@ -411,7 +419,13 @@ class IngestionService:
                 with posthog_user_context(user_id, posthog_trace_id, session_id):
                     await asyncio.wait_for(
                         index_episode(
-                            self.graphiti, user_id, episode_uuid, summary, turns, apply=True
+                            self.graphiti,
+                            user_id,
+                            episode_uuid,
+                            summary,
+                            turns,
+                            apply=True,
+                            documents=documents,
                         ),
                         timeout=32,
                     )
@@ -468,6 +482,7 @@ class IngestionService:
         summary: str | None,
         user_turns: list[str],
         closed_edges: list[str],
+        documents: list[str],
     ) -> None:
         async with self.graphiti.driver.session() as session:
             await session.run(
@@ -475,13 +490,14 @@ class IngestionService:
                 MATCH (e:Episodic {uuid: $uuid, group_id: $user_id})
                 SET e.summary = coalesce($summary, e.summary),
                     e.recall_user_turns = $user_turns,
-                    e.recall_closed_edges = $closed_edges
+                    e.recall_closed_edges = $closed_edges, e.attachment_evidence=$documents
                 """,
                 uuid=episode_uuid,
                 user_id=user_id,
                 summary=summary,
                 user_turns=user_turns,
                 closed_edges=closed_edges,
+                documents=documents,
             )
 
     def _should_ingest(self, messages: list[IngestMessage]) -> bool:
@@ -490,14 +506,16 @@ class IngestionService:
             return False
 
         total_chars = sum(len(msg.content) for msg in messages)
-        if total_chars < MIN_TOTAL_CHARS:
+        if total_chars < MIN_TOTAL_CHARS and not any(
+            m.role == "user" and m.images for m in messages
+        ):
             return False
 
         return True
 
     def _format_message_for_graphiti(self, msg: IngestMessage) -> str:
         if msg.role == "user":
-            return f"User: {msg.content}"
+            return f"User: {msg.content}" + (" [image attached]" if msg.images else "")
         content = msg.content
         if len(content) > ASSISTANT_TRUNCATE_LIMIT:
             content = content[:ASSISTANT_TRUNCATE_LIMIT] + "..."

@@ -13,6 +13,7 @@ class IngestMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     timestamp: int = Field(..., description="Unix timestamp in milliseconds")
+    images: list[str] = Field(default_factory=list, repr=False, exclude=True)
 
 
 class IngestMetadata(BaseModel):

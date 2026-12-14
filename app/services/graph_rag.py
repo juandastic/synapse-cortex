@@ -29,9 +29,11 @@ from graphiti_core.search.search_config_recipes import (
 
 from app.core.posthog import capture_span, new_trace_id, posthog_user_context
 from app.schemas.models import ChatCompletionRequest, ChatMessage
+from app.services.case_recall import mentions, recall_case, subject
 from app.services.continuity import recall_continuity
 from app.services.episode_recall import recall_episode_excerpts
 from app.services.memory_focus import focus_memory, keywords, longitudinal
+from app.services.prompt_context import CONTINUITY_HEADER
 from app.services.prompt_context import RAG_HEADER as _RAG_HEADER
 
 logger = logging.getLogger(__name__)
@@ -298,18 +300,20 @@ async def retrieve_graph_rag_context(
     episode_query = build_search_query(messages, include_recent_context=False)
     graph_query = build_search_query(messages) if search_graph else ""
 
-    turns = [" ".join(words) for role, words in _recent_turns(messages) if role == "user"][::-1]
+    turns = [_extract_text(m) for m in messages if m.role == "user"][-5:]
     current = turns[-1] if turns else ""
-    previous = turns[0] if len(turns) > 1 else ""
+    previous = turns[-2] if len(turns) > 1 else ""
+    name = subject(turns)
     stats = {}
     connections = ""
     start_search = time.monotonic()
     with posthog_user_context(user_id, posthog_trace_id):
         if episode_query or graph_query:
-            results, excerpts, connections = await asyncio.gather(
+            results, excerpts, connections, timeline = await asyncio.gather(
                 _search_graph(graphiti, graph_query, user_id, search_graph),
                 _timed_episodes(graphiti.driver, episode_query, user_id, stats),
                 recall_continuity(graphiti, user_id, current, previous, stats),
+                recall_case(graphiti.driver, user_id, turns, name, stats),
                 return_exceptions=True,
             )
             if isinstance(connections, Exception):
@@ -317,6 +321,11 @@ async def retrieve_graph_rag_context(
                 connections = ""
             elif isinstance(connections, BaseException):
                 raise connections
+            if isinstance(timeline, Exception):
+                stats["case_error"] = True
+                timeline = ""
+            elif isinstance(timeline, BaseException):
+                raise timeline
             if isinstance(excerpts, TimeoutError):
                 logger.info("Episode recall timed out; continuing with graph memory")
                 excerpts = []
@@ -327,6 +336,18 @@ async def retrieve_graph_rag_context(
                 excerpts = []
             elif isinstance(excerpts, BaseException):
                 raise excerpts
+            if timeline:
+                if name:
+                    # Retain attributed semantic evidence for this person even without
+                    # shared topic words. Drop unrelated passages about other people.
+                    matching = [
+                        line
+                        for line in connections.splitlines()
+                        if line.startswith("- ") and mentions(line, name)
+                    ]
+                    connections = CONTINUITY_HEADER + "\n".join(matching) if matching else ""
+                    excerpts = [x for x in excerpts if mentions(x, name)]
+                connections = (connections or CONTINUITY_HEADER) + "\n" + timeline
             if isinstance(results, Exception) and (excerpts or connections):
                 logger.warning(
                     "Graph search failed; using retrieved conversation excerpts", exc_info=results
@@ -335,7 +356,7 @@ async def retrieve_graph_rag_context(
             if isinstance(results, BaseException):
                 raise results
         else:
-            results, excerpts = SearchResults(), []
+            results, excerpts, timeline = SearchResults(), [], ""
     search_ms = (time.monotonic() - start_search) * 1000
 
     # Closed or superseded facts may only return through attributed episode evidence.
@@ -348,10 +369,11 @@ async def retrieve_graph_rag_context(
         # Graphiti sets expired_at immediately even for a scheduled future end.
         return end > now if end is not None else not getattr(edge, "expired_at", None)
 
-    active_edges = [e for e in results.edges if active(e)]
+    scoped = name if timeline else ""
+    active_edges = [e for e in results.edges if active(e) and mentions(e.fact, scoped)]
     try:
         focus = ""
-        if search_graph and longitudinal(current):
+        if search_graph and not scoped and longitudinal(current):
             focus = await asyncio.to_thread(
                 focus_memory, compilation, active_edges, included_edge_ids, current, previous
             )
@@ -360,7 +382,11 @@ async def retrieve_graph_rag_context(
         focus = ""
         stats["focus_error"] = True
     eligible_edges = [edge for edge in active_edges if edge.uuid not in included_edge_ids]
-    eligible_nodes = [node for node in results.nodes if node.uuid not in included_node_ids]
+    eligible_nodes = [
+        node
+        for node in results.nodes
+        if node.uuid not in included_node_ids and mentions(node.name + " " + node.summary, scoped)
+    ]
     # Preserve Graphiti's reciprocal rank fusion, including semantic-only hits.
     new_edges = eligible_edges[:10]
     new_nodes = eligible_nodes[:10]

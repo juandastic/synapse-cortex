@@ -212,3 +212,67 @@ async def test_semantic_recall_is_scoped_idempotent_and_respects_revocations():
                 owner=owner,
                 other=other,
             )
+
+
+async def test_timeline_doc_never_crosses_owner_or_correction():
+    from app.services.case_recall import recall_case
+
+    owner = uuid4().hex
+    other = uuid4().hex
+    now = datetime.now(UTC)
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{int(_PORT)}") as neo:
+        try:
+            await neo.execute_query(
+                """UNWIND [$owner,$other] AS u
+            CREATE (:Episodic {group_id:u,uuid:u,source:'message',created_at:$now,summary:'Andrea volvió de viaje', attachment_evidence:['Informe '+u]})""",
+                owner=owner,
+                other=other,
+                now=now,
+            )
+
+            async def lookup():
+                return await recall_case(neo, owner, ["¿Qué pasó con Andrea?"], "andrea", {})
+
+            text = await lookup()
+            assert owner in text and other not in text
+            await neo.execute_query(
+                """CREATE (:Episodic {group_id:$owner,source:'text',name:'user_memory_correction',created_at:$now})""",
+                owner=owner,
+                now=now + timedelta(seconds=2),
+            )
+            assert not await lookup()
+        finally:
+            await neo.execute_query(
+                "MATCH (e:Episodic) WHERE e.group_id IN [$owner,$other] DETACH DELETE e",
+                owner=owner,
+                other=other,
+            )
+
+
+async def test_backfill_scope_preview_and_idempotence():
+    from unittest.mock import AsyncMock
+
+    from app.scripts.backfill_evidence import backfill
+
+    owner = uuid4().hex
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{_PORT}", auth=None) as neo:
+        graph = SimpleNamespace(
+            driver=neo, embedder=SimpleNamespace(create=AsyncMock(return_value=[0.1, 0.2]))
+        )
+        item = dict(owner=owner, name="session_a", id=owner, documents=["Informe 123456789"])
+        try:
+            await neo.execute_query(
+                "CREATE (:Episodic {group_id:$owner,name:'session_a',uuid:$owner,source:'message',created_at:datetime()})",
+                owner=owner,
+            )
+            assert await backfill(graph, owner, item) == "eligible"
+            assert await backfill(graph, "other", item, True) == "mismatch"
+            assert await backfill(graph, owner, {**item, "name": "session_b"}, True) == "skipped"
+            graph.embedder.create.assert_not_called()
+            assert await backfill(graph, owner, item, True) == "updated"
+            assert await backfill(graph, owner, item, True) == "skipped"
+            graph.embedder.create.assert_awaited_once_with("Informe [redacted]")
+        finally:
+            await neo.execute_query(
+                "MATCH (e:Episodic {group_id:$owner}) DETACH DELETE e", owner=owner
+            )

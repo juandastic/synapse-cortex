@@ -17,7 +17,13 @@ async def run(graph, user, ids, *, apply=False):
     print(f"Eligible {len(records)} of {len(set(ids))}. Apply = {apply}")
     for record in records:
         result = await index_episode(
-            graph, user, record["id"], record["summary"], record["turns"], apply=apply
+            graph,
+            user,
+            record["id"],
+            record["summary"],
+            record["turns"],
+            apply=apply,
+            documents=record.get("documents") or [],
         )
         # Keep private passages out of shell history and logs.
         print(record["id"][:8], result["kinds"] if result else "skipped")

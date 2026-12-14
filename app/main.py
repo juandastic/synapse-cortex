@@ -165,7 +165,12 @@ async def lifespan(app: FastAPI):
     )
     await persisted.start()
     hydration_service.persisted = persisted
-    ingestion_service = IngestionService(graphiti, settings.graphiti_model, persisted.changed)
+    ingestion_service = IngestionService(
+        graphiti,
+        settings.graphiti_model,
+        persisted.changed,
+        vision=primary_raw_genai_client or raw_genai_client,
+    )
     generation_service = GenerationService(
         generation_client,
         grounding_enabled=settings.grounding_enabled,

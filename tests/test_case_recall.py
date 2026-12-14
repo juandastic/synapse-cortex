@@ -1,0 +1,111 @@
+import base64
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.schemas.models import (
+    ChatCompletionRequest,
+    ChatMessage,
+    CompilationMetadataResponse,
+    IngestMessage,
+)
+from app.services.attachment_evidence import extract_documents
+from app.services.case_recall import recall_case, subject
+from app.services.graph_rag import maybe_run_graph_rag
+
+
+def record(day, text, docs=(), owner="owner"):
+    return dict(owner=owner, id=day, date=day, digest=text, docs=docs, turns=[])
+
+
+def test_keep_subject_until_switch_or_reset():
+    turns = [
+        "Esta es la fórmula para Andrea",
+        "¿Otras alternativas?",
+        "El diagnóstico del que hablamos antes",
+    ]
+    assert subject(turns) == "andrea"
+    assert subject(turns + ["Ahora es para Julia"]) == "julia"
+    assert not subject(turns + ["Cambiando de tema, hablemos de mi trabajo"])
+    assert not subject(turns + ["Para Andrea y para María"])
+
+
+@pytest.mark.parametrize("index", [1, 2, 3])
+async def test_subject_timeline_reaches_model_without_exact_word_match(index):
+    turns = [
+        "Esta es la fórmula para Andrea",
+        "¿Hay otras opciones para la infección?",
+        "Es la ileítis de la que hablamos antes",
+    ]
+    records = [
+        record("2026-12-11", "Andrea volvió de viaje."),
+        record("2026-12-12", "Andrea quedó hospitalizada.", ["Informe: ileítis."]),
+        record("2026-12-14", "Andrea privada", owner="different"),
+        record("2026-12-14", "Otro paciente"),
+    ]
+
+    async def run(q, **kwargs):
+        assert kwargs["user"] == "owner"
+        return (records if kwargs.get("subject") == "andrea" else [], None, None)
+
+    graph = SimpleNamespace(
+        driver=SimpleNamespace(
+            execute_query=AsyncMock(side_effect=run), provider="neo4j", fulltext_syntax=""
+        ),
+        search_=AsyncMock(
+            return_value=SimpleNamespace(
+                edges=[SimpleNamespace(uuid="old", fact="Otro paciente")], nodes=[]
+            )
+        ),
+    )
+    req = ChatCompletionRequest(
+        user_id="owner",
+        messages=[ChatMessage(role="user", content=t) for t in turns[:index]],
+        system_instruction="Instructions",
+        compilationMetadata=CompilationMetadataResponse(
+            is_partial=True, total_estimated_tokens=1, included_node_ids=[], included_edge_ids=[]
+        ),
+    )
+    await maybe_run_graph_rag(req, graph)
+    out = req.system_instruction
+    assert (
+        "hospitalizada" in out
+        and "ileítis" in out
+        and out.index("de viaje") < out.index("hospitalizada")
+    )
+    assert "privada" not in out and "Otro paciente" not in out
+
+
+async def test_read_only_documents_and_do_not_persist_bytes():
+    data = base64.b64encode(b"\x89PNG\r\n\x1a\nabc").decode()
+    item = IngestMessage(role="user", timestamp=1, content="", images=[data])
+    assert data not in item.model_dump_json()
+    generate = AsyncMock(
+        side_effect=[
+            RuntimeError(),
+            SimpleNamespace(text="Informe del día"),
+            SimpleNamespace(text="NONE"),
+        ]
+    )
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    assert await extract_documents(client, ["bad", data, data, data]) == ["Informe del día"]
+
+
+async def test_second_lookup_for_document_in_old_report():
+    rows = [record("2026-12-11", "Informe de control", ["Resultado: fractura consolidada"])]
+    driver = SimpleNamespace(execute_query=AsyncMock(return_value=(rows, None, None)))
+    stats = {}
+    result = await recall_case(driver, "owner", ["Recuerdas la fractura que te conté"], "", stats)
+    assert stats["case_reminder"] and "fractura consolidada" in result
+
+
+async def test_reminder_retries_with_previous_topic():
+    rows = [record("2026-11-01", "Informe", ["Fractura consolidada"])]
+    driver = SimpleNamespace(execute_query=AsyncMock(return_value=(rows, None, None)))
+    result = await recall_case(
+        driver, "owner", ["¿Cómo sigue la fractura?", "Ya te lo conté"], "", {}
+    )
+    assert "Fractura" in result
+    assert "fractura" in driver.execute_query.await_args.kwargs["terms"]
+    assert not await recall_case(driver, "owner", ["¿Recuerdas el informe?"], "", {})

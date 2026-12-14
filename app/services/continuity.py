@@ -36,7 +36,7 @@ identifiers. Never infer a diagnosis, cause, or fact. Keep each passage within 3
 Use an empty list if there is no durable evidence."""
 
 
-async def build_index(graph, summary, turns):
+async def build_index(graph, summary, turns, documents=()):
     """Only typed user turns can supply direct evidence. Legacy digests stay labeled as such."""
     quotes = []
     kinds = []
@@ -68,7 +68,7 @@ async def build_index(graph, summary, turns):
                     break
         except Exception:
             logger.warning("Personal evidence selection failed; retaining the episode digest")
-    document = "\n".join(filter(None, [*quotes, (summary or "")[:800]]))
+    document = "\n".join(filter(None, [*quotes, (summary or "")[:800], *documents]))
     if not document:
         return None
     vector = await asyncio.wait_for(graph.embedder.create(document), timeout=10)
@@ -80,17 +80,23 @@ async def build_index(graph, summary, turns):
 _WRITE = """
 MATCH (e:Episodic {group_id:$user,uuid:$id,source:'message'})
 WHERE e.continuity_v1 IS NULL AND coalesce(e.summary,'')=$summary
- AND coalesce(e.recall_user_turns,[])=$turns
+ AND coalesce(e.recall_user_turns,[])=$turns AND coalesce(e.attachment_evidence,[])=$documents
 SET e.continuity_v1=$vector,e.continuity_quotes=$quotes,e.continuity_kinds=$kinds
 RETURN e.uuid AS id
 """
 
 
-async def index_episode(graph, user, episode_id, summary, turns, *, apply):
-    index = await build_index(graph, summary, turns)
+async def index_episode(graph, user, episode_id, summary, turns, *, apply, documents=()):
+    index = await build_index(graph, summary, turns, documents)
     if index and apply:
         rows, _, _ = await graph.driver.execute_query(
-            _WRITE, user=user, id=episode_id, summary=summary or "", turns=turns or [], **index
+            _WRITE,
+            user=user,
+            id=episode_id,
+            summary=summary or "",
+            turns=turns or [],
+            documents=list(documents),
+            **index,
         )
         if not rows:
             return None
@@ -118,9 +124,9 @@ MATCH (e:Episodic {group_id:$user,source:'message'})
 CANDIDATES = (
     _ELIGIBLE
     + """
- AND e.continuity_v1 IS NULL AND (e.summary IS NOT NULL OR size(e.recall_user_turns)>0)
+ AND e.continuity_v1 IS NULL AND (e.summary IS NOT NULL OR size(e.recall_user_turns)>0 OR size(e.attachment_evidence)>0)
  AND e.uuid IN $ids
-RETURN e.uuid AS id,e.summary AS summary,e.recall_user_turns AS turns
+RETURN e.uuid AS id,e.summary AS summary,e.recall_user_turns AS turns,e.attachment_evidence AS documents
 ORDER BY e.created_at DESC LIMIT 100
 """
 )
@@ -140,7 +146,7 @@ CALL {
  WHERE score >= $fact_min
  ORDER BY score DESC,r.uuid LIMIT 6
  RETURN r.group_id AS owner, 'fact' AS kind,r.fact AS text,score,
-   left(toString(r.created_at),10) AS date, [] AS quotes, [] AS kinds
+   left(toString(r.created_at),10) AS date, [] AS quotes, [] AS kinds, [] AS documents
  UNION ALL
 """
     + _CORRECTION
@@ -161,9 +167,9 @@ CALL {
  WITH e,score ORDER BY score DESC,e.uuid LIMIT 2
  RETURN e.group_id AS owner,'episode' AS kind,left(e.summary,600) AS text,score,
    left(toString(coalesce(e.valid_at,e.created_at)),10) AS date,
-   e.continuity_quotes AS quotes,e.continuity_kinds AS kinds
+   e.continuity_quotes AS quotes,e.continuity_kinds AS kinds,e.attachment_evidence AS documents
 }
-RETURN owner,kind,text,score,date,quotes,kinds ORDER BY score DESC
+RETURN owner,kind,text,score,date,quotes,kinds,documents ORDER BY score DESC
 """
 )
 
@@ -237,6 +243,12 @@ async def recall_continuity(graph, user, current, previous, stats):
             label = "User passages"
         else:
             label = "Conversation digest" if kind == "episode" else "Graph record"
+        if kind == "episode" and row.get("documents"):
+            # Keep source attribution explicit even if direct user quotes were selected.
+            lines.append(
+                f"- Automated document transcription ({row['date']}): "
+                + json.dumps(" ".join(row["documents"])[:1300], ensure_ascii=False)
+            )
         if not value or value in seen:
             continue
         seen.add(value)
