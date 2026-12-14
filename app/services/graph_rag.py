@@ -29,6 +29,7 @@ from graphiti_core.search.search_config_recipes import (
 
 from app.core.posthog import capture_span, new_trace_id, posthog_user_context
 from app.schemas.models import ChatCompletionRequest, ChatMessage
+from app.services.continuity import recall_continuity
 from app.services.episode_recall import recall_episode_excerpts
 from app.services.memory_focus import focus_memory, keywords, longitudinal
 from app.services.prompt_context import RAG_HEADER as _RAG_HEADER
@@ -297,15 +298,25 @@ async def retrieve_graph_rag_context(
     episode_query = build_search_query(messages, include_recent_context=False)
     graph_query = build_search_query(messages) if search_graph else ""
 
+    turns = [" ".join(words) for role, words in _recent_turns(messages) if role == "user"][::-1]
+    current = turns[-1] if turns else ""
+    previous = turns[0] if len(turns) > 1 else ""
     stats = {}
+    connections = ""
     start_search = time.monotonic()
     with posthog_user_context(user_id, posthog_trace_id):
         if episode_query or graph_query:
-            results, excerpts = await asyncio.gather(
+            results, excerpts, connections = await asyncio.gather(
                 _search_graph(graphiti, graph_query, user_id, search_graph),
                 _timed_episodes(graphiti.driver, episode_query, user_id, stats),
+                recall_continuity(graphiti, user_id, current, previous, stats),
                 return_exceptions=True,
             )
+            if isinstance(connections, Exception):
+                stats["continuity_error"] = True
+                connections = ""
+            elif isinstance(connections, BaseException):
+                raise connections
             if isinstance(excerpts, TimeoutError):
                 logger.info("Episode recall timed out; continuing with graph memory")
                 excerpts = []
@@ -316,7 +327,7 @@ async def retrieve_graph_rag_context(
                 excerpts = []
             elif isinstance(excerpts, BaseException):
                 raise excerpts
-            if isinstance(results, Exception) and excerpts:
+            if isinstance(results, Exception) and (excerpts or connections):
                 logger.warning(
                     "Graph search failed; using retrieved conversation excerpts", exc_info=results
                 )
@@ -327,9 +338,6 @@ async def retrieve_graph_rag_context(
             results, excerpts = SearchResults(), []
     search_ms = (time.monotonic() - start_search) * 1000
 
-    turns = [" ".join(words) for role, words in _recent_turns(messages) if role == "user"][::-1]
-    current = turns[-1] if turns else ""
-    previous = turns[0] if len(turns) > 1 else ""
     # Closed or superseded facts may only return through attributed episode evidence.
     now = datetime.now(UTC)
 
@@ -369,6 +377,8 @@ async def retrieve_graph_rag_context(
         context_block = "\n".join(filter(None, (graph_context, quote_context)))
     if focus:
         context_block = "\n".join(filter(None, (context_block, focus)))
+    if connections:
+        context_block = "\n".join(filter(None, (context_block, connections)))
     total_ms = (time.monotonic() - start_total) * 1000
 
     deduped_edges = len(active_edges) - len(eligible_edges)

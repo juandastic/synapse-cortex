@@ -32,6 +32,7 @@ from app.schemas.models import (
     IngestMessage,
     IngestRequest,
 )
+from app.services.continuity import index_episode
 from app.services.episode_recall import bounded_user_turns
 from app.services.job_store import complete_job, create_job, fail_job, get_job
 
@@ -61,7 +62,8 @@ EPISODE_EXTRACTION_INSTRUCTIONS = (
     "topical ingredients, foods, or routines), so those constraints are preserved as relations "
     "even when no brand name is given. Preserve what the User said, decided, or felt about "
     "the event, including details that do not name a person or place, when supported by the "
-    "episode. Attribute perceptions, emotions, and uncertainty to the speaker. Do not turn "
+    "episode. Preserve changes in ability, goals, recurring experiences and corrections "
+    "with their concrete context. Attribute perceptions, emotions, and uncertainty to the speaker. Do not turn "
     "suggestions or interpretations by Assistant into facts about the User. In fact text, "
     "preserve the speaker's temporal wording for past events. Use an exact event date in the "
     "fact only if the user explicitly supplied it. Populate validity timestamps for current "
@@ -73,7 +75,8 @@ SUMMARY_PROMPT = (
     "Summarize this conversation in 2-4 concise sentences in the same language as the "
     "conversation. Focus on: key topics discussed, concrete products or practices mentioned, "
     "durable user preferences, dislikes, or adverse reactions, decisions made, and important "
-    "insights. Attribute preferences and reactions to the user rather than assistant "
+    "insights. Prioritize the user's own corrections, recurring patterns, what changed, "
+    "what is still hard, and the purpose behind decisions. Attribute preferences and reactions to the user rather than assistant "
     "suggestions. Be factual and concise. Return the summary in the requested JSON schema."
 )
 
@@ -387,19 +390,33 @@ class IngestionService:
                 "Optional episode summary failed; graph ingestion committed",
                 exc_info=True,
             )
+        turns = bounded_user_turns([msg.content for msg in messages if msg.role == "user"])
         try:
             await asyncio.wait_for(
                 self._store_episode_evidence(
                     episode_uuid,
                     user_id,
                     summary,
-                    bounded_user_turns([msg.content for msg in messages if msg.role == "user"]),
+                    turns,
                     closed_edges,
                 ),
                 timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
             )
         except Exception:
             logger.warning("Optional episode evidence could not be saved", exc_info=True)
+            return
+        # Commit the ordinary digest first. An embedding outage must not lose lexical recall.
+        if getattr(self.graphiti, "embedder", None):
+            try:
+                with posthog_user_context(user_id, posthog_trace_id, session_id):
+                    await asyncio.wait_for(
+                        index_episode(
+                            self.graphiti, user_id, episode_uuid, summary, turns, apply=True
+                        ),
+                        timeout=32,
+                    )
+            except Exception:
+                logger.warning("Optional continuity index unavailable for this episode")
 
     async def _notify_hydration_changed(self, user_id: str) -> None:
         if self.hydration_changed is None:

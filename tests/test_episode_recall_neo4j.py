@@ -152,3 +152,63 @@ async def test_recall_keeps_updates_and_historical_facts_with_real_cypher():
             assert not await recall_episode_excerpts(driver, "Acme y la despedida", owner)
         finally:
             await neo.execute_query("MATCH (n {group_id: $owner}) DETACH DELETE n", owner=owner)
+
+
+async def test_semantic_recall_is_scoped_idempotent_and_respects_revocations():
+    from unittest.mock import AsyncMock
+
+    from app.services.continuity import CANDIDATES, index_episode, recall_continuity
+
+    owner = uuid4().hex
+    other = uuid4().hex
+    now = datetime.now(UTC)
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{int(_PORT)}") as neo:
+        driver = SimpleNamespace(execute_query=neo.execute_query)
+        graph = SimpleNamespace(
+            driver=driver, embedder=SimpleNamespace(create=AsyncMock(return_value=[1.0, 0.0]))
+        )
+        try:
+            await neo.execute_query(
+                """
+            UNWIND [$owner,$other] AS user
+            CREATE (e:Episodic {group_id:user,source:'message',uuid:user,summary:user,created_at:$now,entity_edges:[user]})
+            CREATE (:Entity {group_id:user})-[:RELATES_TO {group_id:user,uuid:user,episodes:[user],fact_embedding:[1.0,0.0],fact:'active '+user,created_at:$now}]->(:Entity {group_id:user})
+            """,
+                owner=owner,
+                other=other,
+                now=now,
+            )
+            for u in (owner, other):
+                data, _, _ = await neo.execute_query(CANDIDATES, user=u, ids=[owner, other])
+                assert [r["id"] for r in data] == [u]
+                assert await index_episode(graph, u, u, u, None, apply=False)
+                assert await index_episode(graph, u, u, u, None, apply=True)
+                assert not await index_episode(graph, u, u, u, None, apply=True)
+
+            async def recall():
+                stats = {}
+                out = await recall_continuity(graph, owner, "planes de carrera", "", stats)
+                assert "continuity_error" not in stats
+                return out
+
+            before = await recall()
+            assert owner in before and other not in before and "digest" in before
+            await neo.execute_query(
+                """CREATE (:Episodic {group_id:$owner,source:'text',name:'user_memory_correction',created_at:$date})""",
+                owner=owner,
+                date=now + timedelta(hours=1),
+            )
+            after = await recall()
+            assert "digest" not in after and "active " + owner in after
+            await neo.execute_query(
+                "MATCH ()-[r:RELATES_TO {uuid:$owner}]->() SET r.expired_at=$now",
+                owner=owner,
+                now=now,
+            )
+            assert not await recall()
+        finally:
+            await neo.execute_query(
+                "MATCH (n) WHERE n.group_id IN [$owner,$other] DETACH DELETE n",
+                owner=owner,
+                other=other,
+            )

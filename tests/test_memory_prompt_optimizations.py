@@ -238,3 +238,66 @@ async def test_legacy_chat_reuses_published_cache_across_fresh_worker_managers()
     creates[0].assert_awaited_once()
     creates[1].assert_not_awaited()
     assert store.rows.await_args.kwargs == {"user": "owner", "revision": "revision"}
+
+
+@pytest.mark.parametrize("cache", [None, "cachedContents/abc"])
+async def test_gemini_v2_keeps_personal_material_out_of_fixed_voice(cache):
+    voice = "# Product contract v2\n\nBe precise.\n\n# Synapse Voice\n\nBe kind."
+    prompt = (
+        voice + "\n\n# Persona role and domain\n\nPrivate persona" + RAG_HEADER + "Recalled story"
+    )
+    req = request(system_instruction=prompt, cache_name=cache, model="gemini-3-flash-preview")
+
+    async def stream():
+        yield SimpleNamespace(text="Hello", candidates=[], usage_metadata=None)
+
+    upstream = AsyncMock(return_value=stream())
+    service = GenerationService(
+        SimpleNamespace(
+            aio=SimpleNamespace(models=SimpleNamespace(generate_content_stream=upstream))
+        )
+    )
+    chunks = [c async for c in service.stream_chat_completion(req)]
+    assert any("Hello" in c for c in chunks)
+    args = upstream.await_args.kwargs
+    prefix = args["contents"][0].parts[0].text
+    assert "Private persona" in prefix and "Recalled story" in prefix
+    if cache:
+        assert args["config"].system_instruction is None
+        assert voice in prefix and "Julia" not in prefix
+    else:
+        assert args["config"].system_instruction == voice
+        assert voice not in prefix and "Julia" in prefix
+
+
+async def test_latest_retrieval_goes_beside_latest_message_without_mutating_history():
+    from app.services.prompt_context import CONTINUITY_HEADER
+
+    req = request(
+        system_instruction=(
+            "# Product contract v2\n\nVoice\n\n# Persona role and domain\n\nPersona"
+            + RAG_HEADER
+            + "Existing graph information\n"
+            + CONTINUITY_HEADER
+            + "An earlier example."
+        ),
+        messages=[
+            {"role": "user", "content": "What about music?"},
+            {"role": "assistant", "content": "Which aspect?"},
+            {"role": "user", "content": "Piano lessons."},
+        ],
+    )
+    original = req.model_copy(deep=True)
+    contents = await GenerationService(None)._build_contents(req, inline_compilation=True)
+    prefix = contents[0].parts[0].text
+    assert "An earlier example." not in prefix
+    assert "Existing graph information" in prefix
+    assert "An earlier example." in contents[-1].parts[0].text
+    assert contents[-1].parts[1].text == "Piano lessons."
+    assert req == original
+
+    req.messages = req.messages[-1:]
+    single = await GenerationService(None)._build_contents(req, inline_compilation=True)
+    assert "Existing graph information" in single[0].parts[0].text
+    assert "An earlier example." in single[0].parts[1].text
+    assert single[0].parts[2].text == "Piano lessons."

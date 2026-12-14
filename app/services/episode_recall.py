@@ -43,16 +43,7 @@ _COMMON_WORDS = frozenset(
 # Check original correction episodes, including ones that never became graph edges.
 # The cutoff deliberately excludes older verbatim evidence for this user: old
 # message bodies cannot tell us which sentences a later correction superseded.
-_EPISODE_SEARCH = """
-CALL {
-    CALL db.index.fulltext.queryNodes('episode_content', $correction_query)
-    YIELD node AS correction
-    WHERE correction.group_id = $user AND correction.source = 'text'
-        AND correction.name IN ['user_memory_correction', 'notion_correction']
-    RETURN max(CASE WHEN correction.created_at IS NULL THEN localdatetime() ELSE localdatetime({datetime:correction.created_at}) END) AS correction_cutoff
-}
-CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
-YIELD node AS e, score
+ELIGIBLE_EPISODE = """
 WHERE e.group_id = $user AND e.source = 'message'
     AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN false
         ELSE correction_cutoff IS NULL OR
@@ -75,6 +66,22 @@ WHERE e.group_id = $user AND e.source = 'message'
                 ELSE localdatetime({datetime:r.expired_at}) <> localdatetime({datetime:r.created_at})
                 END
     }
+"""
+
+_EPISODE_SEARCH = (
+    """
+CALL {
+    CALL db.index.fulltext.queryNodes('episode_content', $correction_query)
+    YIELD node AS correction
+    WHERE correction.group_id = $user AND correction.source = 'text'
+        AND correction.name IN ['user_memory_correction', 'notion_correction']
+    RETURN max(CASE WHEN correction.created_at IS NULL THEN localdatetime() ELSE localdatetime({datetime:correction.created_at}) END) AS correction_cutoff
+}
+CALL db.index.fulltext.queryNodes('episode_content', $query, {limit: $scan_limit})
+YIELD node AS e, score
+"""
+    + ELIGIBLE_EPISODE
+    + """
 // Later turns from legacy transcripts without summaries cannot be used as attributed evidence.
 WITH e, score
 ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid LIMIT $limit
@@ -102,6 +109,7 @@ RETURN periods,e.group_id AS owner, toString(coalesce(e.valid_at,e.created_at)) 
         THEN left(e.content, $legacy_chars) END AS legacy_content
 ORDER BY (e.recall_user_turns IS NULL AND e.summary IS NULL), score DESC, e.created_at DESC, e.uuid
 """
+)
 
 
 def _word(value: str) -> str:

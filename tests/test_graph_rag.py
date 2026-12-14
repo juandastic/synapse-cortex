@@ -726,3 +726,25 @@ async def test_focus_gates_and_preserves_the_compiled_source_date(mode):
         assert req.system_instruction == "Be kind"
         if mode != "casual":
             assert not result.enabled and result.skip_reason
+
+
+async def test_continuity_reaches_system_prompt_even_if_graph_search_fails(monkeypatch):
+    graph = SimpleNamespace(driver=episode_driver(), search_=AsyncMock(side_effect=TimeoutError()))
+    remembered = "Earlier progress: gradually resumed painting."
+    continuity = AsyncMock(return_value=remembered)
+    monkeypatch.setattr("app.services.graph_rag.recall_continuity", continuity)
+    request = chat_request(
+        messages=[
+            ChatMessage(role="user", content="I used to paint every evening."),
+            ChatMessage(role="assistant", content="Some unrelated assistant speculation."),
+            ChatMessage(role="user", content="I painted a landscape today."),
+        ]
+    )
+    outcome = await maybe_run_graph_rag(request, graph)
+    assert outcome.enabled
+    assert remembered in request.system_instruction
+    assert continuity.await_args.args[2:4] == (
+        "I painted a landscape today.",
+        "I used to paint every evening.",
+    )
+    assert "speculation" not in request.system_instruction

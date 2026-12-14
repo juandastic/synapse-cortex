@@ -2,6 +2,7 @@
 
 import re
 
+CONTINUITY_HEADER = "Possible connections to earlier conversations. "
 RAG_HEADER = (
     "\n\n### RELEVANT EPISODIC MEMORY FOR THIS TURN ###\n"
     "(The following facts, entities, and conversation excerpts were retrieved "
