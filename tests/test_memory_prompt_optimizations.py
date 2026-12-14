@@ -270,7 +270,8 @@ async def test_gemini_v2_keeps_personal_material_out_of_fixed_voice(cache):
         assert voice not in prefix and "Julia" in prefix
 
 
-async def test_latest_retrieval_goes_beside_latest_message_without_mutating_history():
+@pytest.mark.parametrize("inline", [True, False])
+async def test_latest_retrieval_goes_beside_latest_message_without_mutating_history(inline):
     from app.services.prompt_context import CONTINUITY_HEADER
 
     req = request(
@@ -288,16 +289,22 @@ async def test_latest_retrieval_goes_beside_latest_message_without_mutating_hist
         ],
     )
     original = req.model_copy(deep=True)
-    contents = await GenerationService(None)._build_contents(req, inline_compilation=True)
+    contents = await GenerationService(None)._build_contents(req, inline_compilation=inline)
     prefix = contents[0].parts[0].text
     assert "An earlier example." not in prefix
     assert "Existing graph information" in prefix
     assert "An earlier example." in contents[-1].parts[0].text
     assert contents[-1].parts[1].text == "Piano lessons."
+    guidance = contents[-1].parts[-1].text
+    assert "requested depth" in guidance and "genuinely open thread" in guidance
+    assert "simply being heard" in guidance and "physical cause" in guidance
+    assert "warm, simple and brief" not in guidance
+    assert "into the opening" not in guidance
+    assert sum("response guidance" in part.text for msg in contents for part in msg.parts) == 1
     assert req == original
 
     req.messages = req.messages[-1:]
-    single = await GenerationService(None)._build_contents(req, inline_compilation=True)
+    single = await GenerationService(None)._build_contents(req, inline_compilation=inline)
     assert "Existing graph information" in single[0].parts[0].text
     assert "An earlier example." in single[0].parts[1].text
     assert single[0].parts[2].text == "Piano lessons."

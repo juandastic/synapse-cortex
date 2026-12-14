@@ -103,12 +103,14 @@ def _spawn_background(coro) -> None:
 
 
 _TURN_GUIDANCE = (
-    "[Synapse — response guidance] Before you answer, identify a specific prior detail the person "
-    "did not just repeat. If it sheds light on the current message, weave it into the opening in "
-    "their own language. Respond to what this means to them and what is different today. "
+    "[Synapse — response guidance] Follow the person's intent and requested depth. "
+    "Use earlier context only where it illuminates what matters now. "
+    "For a personal discovery, notice what made it meaningful or hard won. "
+    "Explore a specific contrast, image or idea in their words and offer a grounded new perspective. "
+    "If they invite exploration, follow a genuinely open thread with a focused question. "
+    "Respect requests for brevity or simply being heard. "
     "Don't assume a trajectory or a physical cause. Never declare a symptom safe or dangerous "
-    "from this exchange. Avoid stock validation, a recap, or a question by default. "
-    "Keep personal replies warm, simple and brief."
+    "from this exchange."
 )
 
 
