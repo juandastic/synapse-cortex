@@ -45,24 +45,47 @@ nosotros usted ustedes quién quien qué cuál cual cuáles cómo como cuando cu
 también tampoco ahora mañana this that there these those someone everyone nobody nothing
 what who where which why when how she they you here everything bogotá medellín navidad
 colombia españa méxico madrid cali diciembre enero febrero marzo abril mayo junio julio agosto
-septiembre octubre noviembre""".split()
+septiembre octubre noviembre lunes martes miércoles jueves viernes sábado domingo""".split()
 )
 _TRAVEL = re.compile(
-    r"\b(?:vengo|viajo|viajé|regreso|volví|llegué|voy|salgo|vuelo)\s+(?:de|para|a)\s+$", re.I
+    r"\b(?:soy|fui|vengo|viajo|viajé|regreso|volví|llegué|voy|salgo|vuelo)\s+(?:de|para|a)\s+$",
+    re.I,
 )
 
 
 def subject(turns):
     # User-authored text only. Stop on a topic reset or ambiguous speakers.
     for turn in reversed(turns[-5:]):
-        names = [
-            m[1] for m in _NAME.finditer(turn) if not _TRAVEL.search(turn[: m.start(1)])
-        ] + _START.findall(turn.strip("¿¡ "))
+        names = [m[1] for m in _NAME.finditer(turn) if not _TRAVEL.search(turn[: m.start(1)])]
         candidates = {n.lower() for n in names if n.lower() not in _STOP}
         if candidates:
             return next(iter(candidates)) if len(candidates) == 1 else ""
         if _RESET.search(turn):
             break
+    return ""
+
+
+async def resolve_subject(driver, user, turns):
+    # A capitalized sentence opener alone is not a name. Require an exact
+    # independent entity in this account before it can displace a prior subject.
+    for i in range(len(turns) - 1, max(-1, len(turns) - 6), -1):
+        turn = turns[i]
+        explicit = subject([turn])
+        if explicit:
+            return explicit
+        if _RESET.search(turn) or len(_NAME.findall(turn)) > 1:
+            return ""
+        first = _START.match(turn.strip("¿¡ "))
+        if first and first[1].lower() not in _STOP:
+            candidate = first[1].lower()
+            rows, _, _ = await driver.execute_query(
+                "MATCH (n:Entity {group_id:$user}) WHERE toLower(n.name)=$candidate RETURN n.group_id AS owner LIMIT 1",
+                user=user,
+                candidate=candidate,
+                routing_="r",
+            )
+            if rows and rows[0]["owner"] == user:
+                return candidate
     return ""
 
 
@@ -95,6 +118,8 @@ ORDER BY e.created_at DESC
 async def recall_case(driver, user, turns, name, stats):
     if not turns:
         return ""
+    if name is None:
+        name = await resolve_subject(driver, user, turns)
     current = turns[-1]
     reminder = bool(_REMINDER.search(current))
     if (

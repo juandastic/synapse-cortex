@@ -11,7 +11,7 @@ from app.schemas.models import (
     IngestMessage,
 )
 from app.services.attachment_evidence import extract_documents
-from app.services.case_recall import recall_case, subject
+from app.services.case_recall import recall_case, resolve_subject, subject
 from app.services.graph_rag import maybe_run_graph_rag
 
 
@@ -78,8 +78,8 @@ async def test_subject_timeline_reaches_model_without_exact_word_match(index):
         and out.index("de viaje") < out.index("hospitalizada")
     )
     assert "privada" not in out
-    # Inherited names add a timeline without hiding independent semantic hits.
-    assert ("Otro paciente" in out) == (index > 1)
+    assert "Otro paciente" in out.split("Related conversation history")[0]
+    assert "Otro paciente" not in out.split("Related conversation history")[1]
 
 
 async def test_read_only_documents_and_do_not_persist_bytes():
@@ -136,8 +136,8 @@ def test_common_words_are_not_people(turn):
 
 
 def test_first_person_resets_carried_subject():
-    assert subject(["Pedro tiene fiebre", "A mí me duele la cabeza"]) == ""
-    assert subject(["Pedro tiene fiebre", "¿Ella sigue igual?", "Ahora yo tengo tos"]) == ""
+    assert subject(["El informe de Pedro", "A mí me duele la cabeza"]) == ""
+    assert subject(["El informe de Pedro", "¿Ella sigue igual?", "Ahora yo tengo tos"]) == ""
 
 
 async def test_camera_heic_is_read_as_document():
@@ -146,3 +146,40 @@ async def test_camera_heic_is_read_as_document():
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
     assert await extract_documents(client, [data]) == ["Documento de prueba"]
     assert generate.await_args.kwargs["contents"][1].inline_data.mime_type == "image/heic"
+
+
+@pytest.mark.parametrize(
+    "turn",
+    [
+        "Aquí está el informe",
+        "Todavía tiene fiebre",
+        "Pero sigue con dolor",
+        "Siempre está cansada",
+        "Nunca volvió a llamar",
+        "Aún sigue igual",
+        "Ahí está el resultado",
+        "Solo tiene tos",
+        "Casi tiene 40",
+        "Something is wrong",
+        "Today was a hard day",
+        "Work is stressful",
+        "Soy de Barranquilla",
+        "Fui a Urgencias",
+        "Mi cita es para Lunes",
+    ],
+)
+async def test_unverified_openers_cannot_create_or_replace_subject(turn):
+    driver = SimpleNamespace(execute_query=AsyncMock(return_value=([], None, None)))
+    assert not await resolve_subject(driver, "owner", [turn])
+    assert await resolve_subject(driver, "owner", ["El informe de Andrea", turn]) == "andrea"
+
+
+async def test_verified_initial_name_can_switch_person():
+    driver = SimpleNamespace(
+        execute_query=AsyncMock(return_value=([{"owner": "owner"}], None, None))
+    )
+    assert (
+        await resolve_subject(driver, "owner", ["El informe de Andrea", "Pedro tiene tos"])
+        == "pedro"
+    )
+    assert driver.execute_query.await_args.kwargs["user"] == "owner"
