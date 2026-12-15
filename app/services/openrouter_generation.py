@@ -23,11 +23,12 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Explicit choices mirrored by the web/Convex chat catalog. No automatic model routing.
 MODEL_CONFIG = {
-    ASTRA: {"reasoning": {"effort": "medium"}, "images": True},
-    "openai/gpt-6.1-sol": {"reasoning": {"effort": "high"}, "images": True},
+    ASTRA: {"reasoning": {"effort": "medium"}, "images": True, "pdf": True},
+    "openai/gpt-6.1-sol": {"reasoning": {"effort": "high"}, "images": True, "pdf": True},
     "anthropic/claude-sonnet-5.5": {
         "reasoning": {"enabled": True, "effort": "high"},
         "images": True,
+        "pdf": True,
     },
     "qwen/qwen3.8-max-0902": {"reasoning": {"effort": "high"}, "images": True},
     "qwen/qwen3.8-27b": {
@@ -70,6 +71,8 @@ class OpenRouterGenerationService:
             raise HTTPException(400, "Unsupported OpenRouter chat model")
         if not self._api_key:
             raise HTTPException(503, "OpenRouter chat generation is not configured")
+        if request.has_pdf and not config.get("pdf"):
+            raise HTTPException(400, "This model does not support native PDF input")
         has_images = any(
             part.type == "image_url"
             for message in request.messages
@@ -134,6 +137,12 @@ class OpenRouterGenerationService:
         return {
             "model": request.model,
             **cache_options,
+            # Never send a document through a third-party OCR fallback.
+            **(
+                {"plugins": [{"id": "file-parser", "pdf": {"engine": "native"}}]}
+                if request.has_pdf
+                else {}
+            ),
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -178,6 +187,7 @@ class OpenRouterGenerationService:
         finish_reason = None
         response_chars = 0
         received_done = False
+        upstream_status = None
         with trace.get_tracer(__name__).start_as_current_span(
             "chat.openrouter.stream",
             attributes={
@@ -198,6 +208,7 @@ class OpenRouterGenerationService:
                         input_messages = payload["messages"]
                 requested_cache = "prompt_cache_options" in payload
                 async with self._open_stream(payload) as response:
+                    upstream_status = response.status_code
                     if requested_cache:
                         history_stats["astra_cache_mode"] = (
                             "explicit" if "prompt_cache_options" in payload else "fallback"
@@ -289,12 +300,15 @@ class OpenRouterGenerationService:
                     normalized_usage,
                 )
                 yield "data: [DONE]\n\n"
-            except Exception as error:  # noqa: BLE001 - Send failures through the already-open SSE response.
+            except Exception as exc:  # noqa: BLE001 - Send failures through the already-open SSE response.
+                error = RuntimeError("PDF generation failed") if request.has_pdf else exc
                 span.record_exception(error)
                 span.set_status(trace.Status(trace.StatusCode.ERROR))
                 logger.warning(
-                    "OpenRouter generation failed for model=%s: %s",
+                    "OpenRouter generation failed for model=%s status=%s type=%s: %s",
                     request.model,
+                    upstream_status,
+                    type(exc).__name__,
                     error,
                 )
                 self._capture_generation(
@@ -338,7 +352,7 @@ class OpenRouterGenerationService:
                 session_id=request.session_id,
                 model=model,
                 provider="openrouter",
-                input_messages=input_messages,
+                input_messages=None if request.has_pdf else input_messages,
                 output="".join(answer_parts),
                 input_tokens=usage.get("prompt_tokens"),
                 output_tokens=usage.get("completion_tokens"),

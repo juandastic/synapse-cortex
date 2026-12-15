@@ -142,8 +142,20 @@ class ImageUrlContentPart(BaseModel):
     image_url: ImageUrlData
 
 
+class PdfFile(BaseModel):
+    filename: Literal["document.pdf"] = "document.pdf"
+    file_data: str = Field(pattern=r"^https://[a-zA-Z0-9.-]+\.r2\.cloudflarestorage\.com/")
+
+
+class PdfContentPart(BaseModel):
+    type: Literal["file"]
+    file: PdfFile
+
+
 ContentPart = Annotated[
-    Annotated[TextContentPart, Tag("text")] | Annotated[ImageUrlContentPart, Tag("image_url")],
+    Annotated[TextContentPart, Tag("text")]
+    | Annotated[ImageUrlContentPart, Tag("image_url")]
+    | Annotated[PdfContentPart, Tag("file")],
     Discriminator("type"),
 ]
 
@@ -194,6 +206,15 @@ class ChatCompletionRequest(BaseModel):
         description="Gemini CachedContent resource name for the compilation.",
     )
     model: str = Field(default="openai/gpt-6.3-astra", description="Model to use for completion")
+
+    @property
+    def has_pdf(self) -> bool:
+        return any(
+            part.type == "file"
+            for message in self.messages
+            if isinstance(message.content, list)
+            for part in message.content
+        )
 
     @model_validator(mode="before")
     @classmethod

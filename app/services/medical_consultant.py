@@ -255,6 +255,8 @@ class MedicalConsultantClient:
             if isinstance(content, list):
                 quoted_parts = []
                 for part in content:
+                    if part["type"] == "file":
+                        continue  # Signed PDFs are only for the selected chat model.
                     if part["type"] == "image_url":
                         reference = f"context_image_{len(images) + 1}"
                         quoted_parts.append({"type": "image_reference", "id": reference})

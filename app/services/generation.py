@@ -292,7 +292,11 @@ class GenerationService:
                     nonlocal active_backend, active_client, backend_fallback_triggered
                     nonlocal use_cache, active_cache_name, gemini_contents
                     _, trigger_cooldown = is_primary_fallback_error(err)
-                    err_summary = truncate_error_message(str(err))
+                    err_summary = (
+                        "PDF generation failed"
+                        if request.has_pdf
+                        else truncate_error_message(str(err))
+                    )
                     err_status = extract_genai_status_code(err)
                     if trigger_cooldown and self._failover is not None:
                         self._failover.mark_primary_exhausted(err_summary)
@@ -301,7 +305,7 @@ class GenerationService:
                         "falling back to Vertex AI: %s",
                         err_status,
                         trigger_cooldown,
-                        err,
+                        err_summary,
                     )
                     backend_fallback_triggered = True
                     active_backend = "vertex"
@@ -361,10 +365,14 @@ class GenerationService:
                         logger.warning(
                             "Gemini cached call failed, falling back to full prompt (cache=%s): %s",
                             active_cache_name,
-                            open_err,
+                            "PDF generation failed" if request.has_pdf else open_err,
                         )
                         request.cache_fallback_triggered = True
-                        request.cache_fallback_error = truncate_error_message(str(open_err))
+                        request.cache_fallback_error = (
+                            "PDF generation failed"
+                            if request.has_pdf
+                            else truncate_error_message(str(open_err))
+                        )
                         if cache_manager is not None and active_cache_name:
                             await cache_manager.invalidate_by_name(active_cache_name)
                         span.add_event(
@@ -627,9 +635,11 @@ class GenerationService:
             except Exception as e:
                 category, code = classify_error(e)
                 upstream_status_code = extract_upstream_status_code(e)
+                # Provider errors can echo the signed URL.
+                safe_error = RuntimeError("PDF generation failed") if request.has_pdf else e
                 mark_span_error(
                     span,
-                    e,
+                    safe_error,
                     category=category,
                     code="CHAT_STREAM_ERROR" if code == "UNEXPECTED_ERROR" else code,
                     extra_attributes={
@@ -650,14 +660,16 @@ class GenerationService:
                         "grounding.search_entry_point_present": bool(grounding_search_entry_point),
                         "upstream.status_code": upstream_status_code,
                         "upstream.error_type": type(e).__name__,
-                        "upstream.error_message": truncate_error_message(str(e)),
+                        "upstream.error_message": truncate_error_message(str(safe_error)),
                     },
                 )
-                logger.error(f"Error during generation: {e}", exc_info=True)
+                logger.error(
+                    "Error during generation: %s", safe_error, exc_info=not request.has_pdf
+                )
                 # Send error as a chunk
                 error_payload = {
                     "error": {
-                        "message": truncate_error_message(str(e)),
+                        "message": truncate_error_message(str(safe_error)),
                         "code": "CHAT_STREAM_ERROR" if code == "UNEXPECTED_ERROR" else code,
                         "category": category,
                         "status_code": upstream_status_code,
@@ -718,6 +730,12 @@ class GenerationService:
                 "posthog_distinct_id": user_id or "anonymous",
                 "posthog_trace_id": trace_id,
             }
+            if any(
+                part.file_data and part.file_data.mime_type == "application/pdf"
+                for content in contents
+                for part in content.parts or []
+            ):
+                kwargs["posthog_privacy_mode"] = True
             if posthog_props:
                 kwargs["posthog_properties"] = posthog_props
             if config is not None:
@@ -796,6 +814,10 @@ class GenerationService:
         for item in content:
             if item.type == "text":
                 parts.append(types.Part.from_text(text=item.text))
+            elif item.type == "file":
+                parts.append(
+                    types.Part.from_uri(file_uri=item.file.file_data, mime_type="application/pdf")
+                )
             elif item.type == "image_url":
                 image_bytes, mime_type = await self._download_image(item.image_url.url)
                 parts.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))

@@ -65,6 +65,47 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cachedContents", json.dumps(payload))
         self.assertNotIn("google_search", json.dumps(payload))
 
+    async def test_native_pdf_is_forwarded_without_ocr_and_only_to_supported_models(self):
+        url = "https://test.r2.cloudflarestorage.com/bucket/pdf/file.pdf?signature=private"
+        parts = [
+            {"type": "file", "file": {"file_data": url, "filename": "document.pdf"}},
+            {"type": "text", "text": "Sum?"},
+        ]
+        messages = [{"role": "user", "content": parts}]
+        for model in ("openai/gpt-6.3-astra", "openai/gpt-6.1-sol", "anthropic/claude-sonnet-5.5"):
+            payload = self.service.build_payload(request(messages=messages, model=model))
+            self.assertEqual(payload["messages"][-1]["content"], parts)
+            self.assertEqual(payload["plugins"][0]["pdf"]["engine"], "native")
+        for model in ("moonshotai/kimi-k2.6", "qwen/qwen3.8-27b"):
+            with self.assertRaises(HTTPException):
+                self.service.build_payload(request(messages=messages, model=model))
+        self.assertNotIn("plugins", self.service.build_payload(request()))
+
+        built = await GenerationService(Mock())._build_parts(
+            request(messages=messages).messages[0].content
+        )
+        self.assertEqual(built[0].file_data.mime_type, "application/pdf")
+        self.assertEqual(built[0].file_data.file_uri, url)
+        self.assertEqual(built[1].text, "Sum?")
+
+    async def test_signed_url_is_not_sent_to_analytics_or_exposed_in_errors(self):
+        url = "https://test.r2.cloudflarestorage.com/bucket/pdf/file.pdf?signature=private"
+        messages = [{"role": "user", "content": [{"type": "file", "file": {"file_data": url}}]}]
+        analytics = Mock()
+        with patch("app.core.posthog._posthog_client", analytics):
+            chunks, _ = await self._stream(
+                json.dumps({"error": {"message": url}}), 400, messages=messages
+            )
+        self.assertNotIn(url, "".join(chunks))
+        self.assertTrue(analytics.capture.called)
+        self.assertNotIn(url, str(analytics.capture.call_args))
+        models = SimpleNamespace(_ph_client=True, generate_content_stream=AsyncMock())
+        service = GenerationService(SimpleNamespace(models=models))
+        req = request(messages=messages, model="gemini-4-neon", provider="vertex")
+        contents = await service._build_contents(req, inline_compilation=True)
+        await service._stream_gemini(req.model, contents, None)
+        self.assertTrue(models.generate_content_stream.await_args.kwargs["posthog_privacy_mode"])
+
     async def test_active_and_legacy_models_use_requested_reasoning(self):
         high_models = {
             "openai/gpt-6.1-sol",
