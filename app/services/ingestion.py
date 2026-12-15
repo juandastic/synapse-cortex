@@ -108,6 +108,7 @@ class IngestionService:
         vision_primary=None,
         vision_failover=None,
     ):
+        self._ingest_lock = asyncio.Lock()
         self.synthesis_llm = synthesis_llm
         self.vision_primary = vision_primary
         self.vision_failover = vision_failover
@@ -150,6 +151,12 @@ class IngestionService:
         )
 
     async def _process_background(self, job_id: str, request: IngestRequest) -> None:
+        # The single worker shares RAM with Neo4j. Queue extraction outside HTTP
+        # handlers so accepting and polling jobs and serving chat remain independent.
+        async with self._ingest_lock:
+            await self._ingest(job_id, request)
+
+    async def _ingest(self, job_id: str, request: IngestRequest) -> None:
         """
         Background task: run Graphiti add_episode, update job store on completion/failure.
         Queues hydration only after finalizing evidence; never waits for compilation.
@@ -171,6 +178,7 @@ class IngestionService:
             total_chunks = len(message_chunks)
             committed_chunks = 0
             skipped_chunks = 0
+            recovered_chunks = 0
             failed_chunks = 0
             last_error: Exception | None = None
             total_nodes = 0
@@ -197,8 +205,22 @@ class IngestionService:
                         if total_chunks == 1
                         else f"session_{request.sessionId}_part_{idx + 1}"
                     )
-                    existing_uuid = await self._existing_episode_uuid(request.userId, episode_name)
-                    if existing_uuid is not None:
+                    existing = await self._existing_episode(request.userId, episode_name)
+                    if existing is not None:
+                        existing_uuid = existing["uuid"]
+                        if existing.get("content") is not None:
+                            await self._finalize_episode_evidence(
+                                episode_uuid=existing_uuid,
+                                user_id=request.userId,
+                                session_id=request.sessionId,
+                                posthog_trace_id=posthog_trace_id,
+                                episode_content=existing["content"],
+                                messages=chunk_messages,
+                                # A later expiry must never become an original historical edge.
+                                closed_edges=None,
+                                existing=existing,
+                            )
+                            recovered_chunks += 1
                         logger.info(
                             f"Skipping already-ingested episode {episode_name} "
                             f"({existing_uuid}) for user {request.userId}"
@@ -315,6 +337,7 @@ class IngestionService:
                         "ingest.edges_extracted": total_edges,
                         "ingest.chunks": total_chunks,
                         "ingest.skipped_chunks": skipped_chunks,
+                        "ingest.recovered_chunks": recovered_chunks,
                         "ingest.episode_id": last_episode_id or "",
                         "duration_ms": round((time.monotonic() - start) * 1000, 2),
                     },
@@ -342,7 +365,7 @@ class IngestionService:
                     duration_ms=elapsed_ms,
                 )
 
-                if committed_chunks > 0 or skipped_chunks == 0 or saved:
+                if committed_chunks > 0 or skipped_chunks == 0 or recovered_chunks or saved:
                     await self._notify_hydration_changed(request.userId)
                 complete_job(
                     job_id,
@@ -354,7 +377,7 @@ class IngestionService:
                 )
 
             except Exception as e:
-                if committed_chunks > 0:
+                if committed_chunks > 0 or recovered_chunks:
                     await self._notify_hydration_changed(request.userId)
                 category, code = classify_error(e)
                 mark_span_error(
@@ -393,29 +416,28 @@ class IngestionService:
                     properties={"$ai_is_error": True, "$ai_error": str(e)[:500]},
                 )
 
-    async def _existing_episode_uuid(self, user_id: str, episode_name: str) -> str | None:
+    async def _existing_episode(self, user_id: str, episode_name: str) -> dict | None:
         driver = getattr(self.graphiti, "driver", None)
         if driver is None or not hasattr(driver, "session"):
             return None
-        try:
-            async with driver.session() as session:
-                result = await session.run(
-                    """
-                    MATCH (e:Episodic {group_id: $user_id, name: $episode_name})
-                    RETURN e.uuid AS uuid
-                    LIMIT 1
-                    """,
-                    user_id=user_id,
-                    episode_name=episode_name,
-                )
-                record = await result.single()
-                return record["uuid"] if record else None
-        except Exception:
-            logger.warning(
-                f"Could not check existing episode {episode_name}; proceeding with ingestion",
-                exc_info=True,
+        # Fail the job on a lookup error. Treating a failed read as a missing
+        # episode can duplicate relationships during a resubmission.
+        async with driver.session() as session:
+            result = await session.run(
+                """
+                MATCH (e:Episodic {group_id:$user_id, name:$episode_name, source:'message'})
+                RETURN e.uuid AS uuid,
+                    CASE WHEN e.recall_user_turns IS NULL OR e.continuity_v1 IS NULL
+                         THEN e.content END AS content,
+                    e.summary AS summary,e.recall_user_turns AS turns,
+                    e.attachment_evidence AS documents,e.continuity_v1 IS NOT NULL AS indexed
+                LIMIT 1
+                """,
+                user_id=user_id,
+                episode_name=episode_name,
             )
-            return None
+            record = await result.single()
+            return dict(record) if record else None
 
     async def _finalize_episode_evidence(
         self,
@@ -426,43 +448,45 @@ class IngestionService:
         posthog_trace_id: str,
         episode_content: str,
         messages: list[IngestMessage],
-        closed_edges: list[str],
+        closed_edges: list[str] | None,
+        existing: dict | None = None,
     ) -> None:
-        summary = None
-        try:
-            with posthog_user_context(user_id, posthog_trace_id, session_id):
-                summary = await asyncio.wait_for(
-                    self._summarize_episode(episode_content),
-                    timeout=SUMMARY_TIMEOUT_SECONDS,
+        existing = existing or {}
+        summary = existing.get("summary")
+        documents = existing.get("documents") or []
+        turns = existing.get("turns")
+        if turns is None:
+            # Match the persisted transcript to the original user turns before
+            # recovering a write interrupted between Graphiti and evidence storage.
+            if existing and any(
+                f"User: {msg.content}" not in episode_content
+                for msg in messages
+                if msg.role == "user"
+            ):
+                raise ValueError("Stored episode does not match submitted user turns")
+            turns = bounded_user_turns([msg.content for msg in messages if msg.role == "user"])
+            if not summary:
+                summary = await self._episode_summary(
+                    user_id, posthog_trace_id, session_id, episode_content
                 )
-        except Exception:
-            logger.warning(
-                "Optional episode summary failed; graph ingestion committed",
-                exc_info=True,
-            )
-        documents = []
-        if self.vision is not None:
-            documents = await extract_documents(
-                self.vision,
-                [img for msg in messages if msg.role == "user" for img in msg.images],
-                primary=self.vision_primary,
-                failover=self.vision_failover,
-            )
-        turns = bounded_user_turns([msg.content for msg in messages if msg.role == "user"])
-        try:
-            await asyncio.wait_for(
-                self._store_episode_evidence(
-                    episode_uuid,
-                    user_id,
-                    summary,
-                    turns,
-                    closed_edges,
-                    documents,
-                ),
-                timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            logger.warning("Optional episode evidence could not be saved", exc_info=True)
+            if self.vision is not None and not documents:
+                documents = await extract_documents(
+                    self.vision,
+                    [img for msg in messages if msg.role == "user" for img in msg.images],
+                    primary=self.vision_primary,
+                    failover=self.vision_failover,
+                )
+            try:
+                await asyncio.wait_for(
+                    self._store_episode_evidence(
+                        episode_uuid, user_id, summary, turns, closed_edges, documents
+                    ),
+                    timeout=SUMMARY_STORE_TIMEOUT_SECONDS,
+                )
+            except Exception:
+                logger.warning("Optional episode evidence could not be saved", exc_info=True)
+                return
+        if existing.get("indexed"):
             return
         # Commit the ordinary digest first. An embedding outage must not lose lexical recall.
         if getattr(self.graphiti, "embedder", None):
@@ -482,6 +506,20 @@ class IngestionService:
                     )
             except Exception:
                 logger.warning("Optional continuity index unavailable for this episode")
+
+    async def _episode_summary(self, user_id, posthog_trace_id, session_id, episode_content):
+        try:
+            with posthog_user_context(user_id, posthog_trace_id, session_id):
+                return await asyncio.wait_for(
+                    self._summarize_episode(episode_content),
+                    timeout=SUMMARY_TIMEOUT_SECONDS,
+                )
+        except Exception:
+            logger.warning(
+                "Optional episode summary failed; graph ingestion committed",
+                exc_info=True,
+            )
+            return None
 
     async def _notify_hydration_changed(self, user_id: str) -> None:
         if self.hydration_changed is None:
@@ -527,16 +565,17 @@ class IngestionService:
         user_id: str,
         summary: str | None,
         user_turns: list[str],
-        closed_edges: list[str],
+        closed_edges: list[str] | None,
         documents: list[str],
     ) -> None:
         async with self.graphiti.driver.session() as session:
             await session.run(
                 """
-                MATCH (e:Episodic {uuid: $uuid, group_id: $user_id})
-                SET e.summary = coalesce($summary, e.summary),
+                MATCH (e:Episodic {uuid: $uuid, group_id: $user_id, source:'message'})
+                WHERE e.recall_user_turns IS NULL
+                SET e.summary = coalesce(e.summary, $summary),
                     e.recall_user_turns = $user_turns,
-                    e.recall_closed_edges = $closed_edges, e.attachment_evidence=CASE WHEN size($documents)>0 THEN $documents ELSE coalesce(e.attachment_evidence,[]) END
+                    e.recall_closed_edges = coalesce(e.recall_closed_edges, $closed_edges), e.attachment_evidence=CASE WHEN size($documents)>0 THEN $documents ELSE coalesce(e.attachment_evidence,[]) END
                 """,
                 uuid=episode_uuid,
                 user_id=user_id,

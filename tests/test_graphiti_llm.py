@@ -539,7 +539,10 @@ async def test_hydration_limits_provider_call_duration(monkeypatch):
     assert not plan["records"]
 
 
-async def test_full_session_prompts_stay_out_of_analytics(make_client, analytics):
+@pytest.mark.parametrize(
+    "prompt_name", ["ingestion.session_synthesis", "ingestion.session_synthesis.compact"]
+)
+async def test_full_session_prompts_stay_out_of_analytics(make_client, analytics, prompt_name):
     from app.services.session_synthesis import Synthesis
 
     def handler(request):
@@ -555,7 +558,7 @@ async def test_full_session_prompts_stay_out_of_analytics(make_client, analytics
     response = await client.generate_response(
         [Message(role="user", content="Original private message")],
         response_model=Synthesis,
-        prompt_name="ingestion.session_synthesis",
+        prompt_name=prompt_name,
     )
     assert response["brief"] == "Private brief"
     props = analytics.capture.call_args.kwargs["properties"]

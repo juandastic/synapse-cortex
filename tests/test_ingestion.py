@@ -489,3 +489,112 @@ async def test_synthesis_carries_the_previous_account_forward_without_renumberin
     payload = json.loads(llm.generate_response.await_args.args[0][-1].content)
     assert payload["previous"] == "First account"
     assert [t["turn"] for t in payload["turns"]] == [3, 4]
+
+
+@pytest.mark.parametrize("repair", ["valid", "too_long", "timeout"])
+async def test_overlong_synthesis_repairs_only_the_draft_and_keeps_original_evidence(
+    monkeypatch, repair
+):
+    import json
+
+    from app.services import session_synthesis as ss
+
+    monkeypatch.setattr(
+        ss.tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=list)
+    )
+    messages = [
+        IngestMessage(role="user", content="private original", timestamp=1),
+        IngestMessage(role="assistant", content="Falta medir la humedad.", timestamp=2),
+    ]
+    draft = dict(
+        brief="Antecedente. " * 70,
+        reasoning="Inicio. " + "Otro detalle. " * 350 + "Corrección final.",
+        contributions=[dict(turn=2, summary="Se propuso medir.", quote="Falta medir la humedad.")],
+    )
+    reply = {
+        "valid": dict(brief="Tema", reasoning="Corrección final."),
+        "too_long": draft,
+        "timeout": TimeoutError(),
+    }[repair]
+    llm = SimpleNamespace(generate_response=AsyncMock(side_effect=[draft, reply]))
+    result = await ss.synthesize(llm, messages)
+    assert result and len(result.brief) <= 750 and len(result.reasoning) <= 4500
+    assert result.reasoning.endswith("Corrección final.")
+    assert result.contributions[0].quote == messages[1].content
+    assert llm.generate_response.await_count == 2
+    prompt = llm.generate_response.await_args.args[0][-1].content
+    assert "private original" not in prompt and "contributions" not in json.loads(prompt)
+    assert "Corrección final." in prompt
+    if repair == "valid":
+        assert result.brief == "Tema"
+
+
+async def test_ingests_do_not_overlap_heavy_background_work(ingest_request):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def add(**kwargs):
+        started.set()
+        await release.wait()
+        return SimpleNamespace(nodes=[], edges=[], episode=None)
+
+    graph = SimpleNamespace(add_episode=AsyncMock(side_effect=add))
+    service = IngestionService(graph, "test")
+    other = ingest_request.model_copy(update={"jobId": uuid4().hex, "sessionId": "other"})
+    try:
+        await service.accept_session(ingest_request)
+        await asyncio.wait_for(started.wait(), 1)
+        await service.accept_session(other)
+        await asyncio.sleep(0)
+        assert graph.add_episode.await_count == 1
+    finally:
+        release.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        remove_job(other.jobId)
+    assert graph.add_episode.await_count == 2
+
+
+async def test_truncated_json_gets_only_one_retry_and_retains_latest_turn(monkeypatch):
+    from app.services import session_synthesis as ss
+
+    monkeypatch.setattr(
+        ss.tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=list)
+    )
+    messages = [
+        IngestMessage(
+            role="assistant", content=f"Observation {n} in the final report.", timestamp=n
+        )
+        for n in range(17)
+    ]
+    contributions = [
+        dict(turn=n, summary="Observation", quote=msg.content) for n, msg in enumerate(messages, 1)
+    ]
+    llm = SimpleNamespace(
+        generate_response=AsyncMock(
+            side_effect=[
+                {"brief": "incomplete"},
+                dict(brief="Summary", reasoning="Latest changes", contributions=contributions),
+            ]
+        )
+    )
+    result = await ss.synthesize(llm, messages)
+    assert result and len(result.contributions) == 16
+    assert result.contributions[-1].quote == messages[-1].content
+    assert llm.generate_response.await_count == 2
+    llm.generate_response = AsyncMock(return_value={"brief": "incomplete"})
+    assert await ss.synthesize(llm, messages) is None
+    assert llm.generate_response.await_count == 2
+
+
+def test_one_oversized_turn_keeps_original_text_and_number_across_windows(monkeypatch):
+    from app.services import session_synthesis as ss
+
+    monkeypatch.setattr(
+        ss.tiktoken, "get_encoding", lambda _: SimpleNamespace(encode_ordinary=list)
+    )
+    monkeypatch.setattr(ss, "WINDOW_TOKENS", 150)
+    text = "Mis observaciones. " * 35 + "Corrección."
+    windows = list(ss._windows([IngestMessage(role="assistant", content=text, timestamp=1)]))
+    assert len(windows) > 1
+    assert all(len(w) == 1 and w[0]["turn"] == 1 for w in windows)
+    assert "".join(w[0]["text"] for w in windows) == text

@@ -206,7 +206,7 @@ class OpenRouterGraphitiClient(LLMClient):
             **openrouter_usage_properties(usage),
             "finish_reason": choices[0].finish_reason if choices else None,
         }
-        if prompt_name == "ingestion.session_synthesis":
+        if (prompt_name or "").startswith("ingestion.session_synthesis"):
             # The full original conversation is needed only for this inference.
             messages, choices = [], []
             error = "Session synthesis failed" if error else None

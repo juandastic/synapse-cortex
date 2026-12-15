@@ -75,7 +75,8 @@ async def extract_documents(client, images, *, primary=None, failover=None):
                 extract_genai_status_code(exc),
             )
 
-    for i in range(0, len(images), 4):
-        batch = await asyncio.gather(*(extract(item) for item in images[i : i + 4]))
+    # Limit concurrent decoded images and provider request buffers on the shared host.
+    for i in range(0, len(images), 2):
+        batch = await asyncio.gather(*(extract(item) for item in images[i : i + 2]))
         notes.extend(text for text in batch if text and text not in notes)
     return notes

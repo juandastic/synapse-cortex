@@ -215,3 +215,22 @@ def test_manifest_deduplication_and_conflicts():
     assert unique_entries([entry, entry]) == [entry]
     with pytest.raises(ValueError):
         unique_entries([entry, dict(entry, owner="b")])
+
+
+async def test_document_transcription_bounds_concurrent_image_buffers():
+    import asyncio
+
+    in_flight = peak = 0
+
+    async def generate(**kwargs):
+        nonlocal in_flight, peak
+        in_flight += 1
+        peak = max(peak, in_flight)
+        await asyncio.sleep(0)
+        in_flight -= 1
+        return SimpleNamespace(text="Texto del documento")
+
+    data = base64.b64encode(b"\xff\xd8\xffimage").decode()
+    client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
+    assert await extract_documents(client, [data] * 5) == ["Texto del documento"]
+    assert peak <= 2

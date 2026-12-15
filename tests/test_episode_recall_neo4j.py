@@ -464,3 +464,99 @@ async def test_session_recall_and_published_brief_require_every_source(change):
                 owner=owner,
                 other=other,
             )
+
+
+async def test_session_generic_long_word_cannot_surface_private_reasoning():
+    from unittest.mock import AsyncMock
+
+    from app.services.continuity import recall_continuity
+    from app.services.session_synthesis import Synthesis, store_synthesis
+
+    user = uuid4().hex
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{int(_PORT)}") as neo:
+        try:
+            await neo.execute_query(
+                "CREATE (:Episodic {uuid:$user,group_id:$user,source:'message',valid_at:datetime()})",
+                user=user,
+            )
+            graph = SimpleNamespace(
+                driver=neo, embedder=SimpleNamespace(create=AsyncMock(return_value=[1.0, 0.0]))
+            )
+            syn = Synthesis(
+                brief="Vivero",
+                reasoning="Hay pendientes y explicaciones sobre el cortavientos del vivero.",
+                contributions=[],
+            )
+            assert await store_synthesis(graph, user, [user], syn, start=1)
+            graph.embedder.create.return_value = [0.52, 0.854]
+            for q in [
+                "¿Cómo hago para organizar mis pendientes de mañana?",
+                "Dame explicaciones sobre fracciones",
+            ]:
+                stats = {}
+                assert not await recall_continuity(graph, user, q, "", stats)
+                assert not stats.get("continuity_error")
+            assert syn.reasoning in await recall_continuity(
+                graph, user, "vivero y cortavientos", "", {}
+            )
+            assert syn.reasoning in await recall_continuity(graph, user, "cortavientos", "", {})
+        finally:
+            await neo.execute_query("MATCH (e:Episodic {group_id:$user}) DELETE e", user=user)
+
+
+@pytest.mark.parametrize("indexed_turns", [False, True])
+async def test_retry_finishes_missing_episode_evidence_without_reextracting_graph(indexed_turns):
+    from unittest.mock import AsyncMock
+
+    from app.schemas.models import IngestRequest
+    from app.services.ingestion import IngestionService
+    from app.services.job_store import create_job, get_job, remove_job
+
+    user, session, job = uuid4().hex, uuid4().hex, uuid4().hex
+    req = IngestRequest(
+        userId=user,
+        sessionId=session,
+        jobId=job,
+        messages=[dict(role="user", content="El viento cambió.", timestamp=1)],
+        metadata=dict(sessionStartedAt=1, sessionEndedAt=2, messageCount=1),
+    )
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{int(_PORT)}") as neo:
+        try:
+            await neo.execute_query(
+                """CREATE (:Episodic {uuid:$user,group_id:$user,name:$name,
+                source:'message',content:'User: El viento cambió.',valid_at:datetime(),
+                recall_user_turns:$turns,summary:$summary,attachment_evidence:['Documento original']})""",
+                user=user,
+                name="session_" + session,
+                turns=["El viento cambió."] if indexed_turns else None,
+                summary="Resumen previo" if indexed_turns else None,
+            )
+            llm = SimpleNamespace(
+                generate_response=AsyncMock(return_value=dict(summary="Resumen nuevo", items=[]))
+            )
+            graph = SimpleNamespace(
+                driver=neo,
+                llm_client=llm,
+                add_episode=AsyncMock(),
+                embedder=SimpleNamespace(create=AsyncMock(return_value=[1.0, 0.0])),
+            )
+            service = IngestionService(graph, "test")
+            create_job(job, user, session)
+            await service._process_background(job, req)
+            assert get_job(job).status == "completed"
+            rows, _, _ = await neo.execute_query(
+                """MATCH (e:Episodic {group_id:$user})
+            RETURN e.summary AS s,e.recall_user_turns AS t,e.continuity_v1 AS v,e.attachment_evidence AS docs""",
+                user=user,
+            )
+            assert len(rows) == 1 and rows[0]["v"] == [1.0, 0.0]
+            assert rows[0]["t"] == ["El viento cambió."] and rows[0]["docs"] == [
+                "Documento original"
+            ]
+            assert rows[0]["s"] == ("Resumen previo" if indexed_turns else "Resumen nuevo")
+            await service._process_background(job, req)
+            graph.add_episode.assert_not_awaited()
+            graph.embedder.create.assert_awaited_once()
+        finally:
+            remove_job(job)
+            await neo.execute_query("MATCH (e:Episodic {group_id:$user}) DELETE e", user=user)
