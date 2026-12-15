@@ -352,7 +352,12 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
         from app.api.routes import chat_completions
         from app.services.graph_rag import GraphRagOutcome
 
-        for model in ("gemini-3.1-pro-preview", "gemini-4-argon", "gemini-4-hydrogen"):
+        for model in (
+            "gemini-3.1-pro-preview",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        ):
             with self.subTest(model=model):
                 req = ChatCompletionRequest(
                     model=model,
@@ -388,13 +393,15 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("gemini answer", "".join(stream))
                 self.assertEqual(req.provider, "vertex")
                 kwargs = models.generate_content_stream.await_args.kwargs
-                self.assertEqual(kwargs["model"], model)
+                self.assertEqual(
+                    kwargs["model"], "gemini-4-neon" if model == "gemini-4-hydrogen" else model
+                )
                 config = kwargs["config"]
-                if model == "gemini-4-hydrogen":
-                    self.assertEqual(config.thinking_config.thinking_level, "MEDIUM")
+                if model in ("gemini-4-hydrogen", "gemini-4-neon"):
+                    self.assertEqual(config.thinking_config.thinking_level, "HIGH")
                 else:
                     self.assertIsNone(config.thinking_config)
-                if model in ("gemini-4-argon", "gemini-4-hydrogen"):
+                if model in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"):
                     self.assertIsNone(req.cache_name)
                     self.assertIsNone(config.cached_content)
                     self.assertIsNotNone(config.tools[0].google_search)

@@ -44,14 +44,19 @@ class CacheManagerGroundingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.aio.caches.create.await_count, 4)
 
     async def test_cache_contains_google_search_when_enabled(self):
-        for model in ("gemini-3.1-pro-preview", "gemini-4-argon", "gemini-4-hydrogen"):
+        for model in (
+            "gemini-3.1-pro-preview",
+            "gemini-4-argon",
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+        ):
             with self.subTest(model=model):
                 client = _FakeClient()
                 manager = CacheManager(client, model, grounding_enabled=True)
                 cache_name, reason = await manager.create_compilation_cache(
                     "user", "x" * MIN_CHARS_FOR_CACHE
                 )
-                if model in ("gemini-4-argon", "gemini-4-hydrogen"):
+                if model in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"):
                     self.assertIsNone(cache_name)
                     self.assertEqual(reason, "implicit_cache_only")
                     self.assertIsNone(client.aio.caches.kwargs)

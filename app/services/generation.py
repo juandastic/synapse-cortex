@@ -688,7 +688,7 @@ class GenerationService:
         """
         target_client = client or self._client
         config_kwargs: dict = {}
-        thinking_level = types.ThinkingLevel.MEDIUM if model == "gemini-4-hydrogen" else None
+        thinking_level = types.ThinkingLevel.HIGH if model == "gemini-4-neon" else None
         if thinking_level is not None:
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=thinking_level)
         if system_instruction and not cache_name:

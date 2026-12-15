@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 # is a conservative estimate. Below this the storage cost outweighs the
 # savings from cheaper cached reads, so we skip caching and send inline.
 MIN_CHARS_FOR_CACHE = 16_000
-IMPLICIT_CACHE_ONLY_MODELS = frozenset({"gemini-4-argon", "gemini-4-hydrogen"})
+IMPLICIT_CACHE_ONLY_MODELS = frozenset({"gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"})
 
 
 class CacheManager:

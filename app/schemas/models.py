@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, Tag, model_serializer
+from pydantic import BaseModel, Discriminator, Field, Tag, field_validator, model_serializer
 
 # =============================================================================
 # Ingest Endpoint Models
@@ -170,7 +170,14 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         description="Gemini CachedContent resource name for the compilation.",
     )
-    model: str = Field(default="gemini-3-flash-preview", description="Model to use for completion")
+    model: str = Field(default="gemini-4-neon", description="Model to use for completion")
+
+    @field_validator("model")
+    @classmethod
+    def retire_hydrogen(cls, value: str) -> str:
+        # Cover older clients and requests that were already queued during rollout.
+        return "gemini-4-neon" if value == "gemini-4-hydrogen" else value
+
     provider: Literal["vertex", "openrouter"] = "vertex"
     stream: bool = Field(default=True, description="Whether to stream the response")
     compilationMetadata: CompilationMetadataResponse | None = None

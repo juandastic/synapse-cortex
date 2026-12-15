@@ -62,7 +62,7 @@ def _stream_client(behavior):
 
 def _chat_request(
     *,
-    model: str = "gemini-4-hydrogen",
+    model: str = "gemini-4-neon",
     compilation: str | None = "Memory context.",
     cache_name: str | None = None,
 ) -> ChatCompletionRequest:

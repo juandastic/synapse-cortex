@@ -146,6 +146,7 @@ async def test_camera_heic_is_read_as_document():
     client = SimpleNamespace(aio=SimpleNamespace(models=SimpleNamespace(generate_content=generate)))
     assert await extract_documents(client, [data]) == ["Documento de prueba"]
     assert generate.await_args.kwargs["contents"][1].inline_data.mime_type == "image/heic"
+    assert generate.await_args.kwargs["model"] == "gemini-4-neon"
 
 
 @pytest.mark.parametrize(

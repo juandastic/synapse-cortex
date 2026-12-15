@@ -46,7 +46,7 @@ async def extract_documents(client, images, *, primary=None, failover=None):
             async def read(backend):
                 async with asyncio.timeout(90):
                     response = await backend.aio.models.generate_content(
-                        model="gemini-4-hydrogen",
+                        model="gemini-4-neon",
                         contents=[_PROMPT, types.Part.from_bytes(data=data, mime_type=mime)],
                         config=types.GenerateContentConfig(temperature=0),
                     )
