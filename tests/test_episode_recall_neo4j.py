@@ -355,6 +355,20 @@ async def test_previous_session_correction_and_retired_chunk(monkeypatch):
                 u=owner,
             )
             assert not await verified_previous_session(request, graph)
+            # A historical relationship mentioned again does not revoke the new exchange.
+            await neo.execute_query(
+                """MATCH ()-[r:RELATES_TO {group_id:$u}]->()
+                SET r.created_at=datetime()-duration('P8D'),
+                    r.expired_at=datetime()-duration('P6D'),
+                    r.invalid_at=datetime()-duration('P7D')""",
+                u=owner,
+            )
+            assert await verified_previous_session(request, graph) == "accepted"
+            # A later correction effective before the conversation still blocks it.
+            await neo.execute_query(
+                "MATCH ()-[r:RELATES_TO {group_id:$u}]->() SET r.expired_at=datetime()", u=owner
+            )
+            assert not await verified_previous_session(request, graph)
             await neo.execute_query("MATCH (n:Entity {group_id:$u}) DETACH DELETE n", u=owner)
             assert await verified_previous_session(request, graph) == "accepted"
             await neo.execute_query(

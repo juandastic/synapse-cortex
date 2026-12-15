@@ -9,7 +9,7 @@ import tiktoken
 
 from app.schemas.models import ChatCompletionRequest, PreviousSession
 from app.services.continuity import _CORRECTION
-from app.services.episode_recall import ELIGIBLE_EPISODE
+from app.services.episode_recall import eligible_episode
 
 logger = logging.getLogger(__name__)
 TOKEN_LIMIT = 2000
@@ -27,7 +27,7 @@ CALL {
     UNWIND episodes AS e
     WITH e, correction_cutoff
 """
-    + ELIGIBLE_EPISODE
+    + eligible_episode(previous_session=True)
     + """
     RETURN count(*) AS eligible
 }

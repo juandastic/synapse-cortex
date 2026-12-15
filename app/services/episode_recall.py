@@ -40,10 +40,28 @@ _COMMON_WORDS = frozenset(
     "we were what when where which who why will with would yesterday you your".split()
 )
 
+
 # Check original correction episodes, including ones that never became graph edges.
 # The cutoff deliberately excludes older verbatim evidence for this user: old
 # message bodies cannot tell us which sentences a later correction superseded.
-ELIGIBLE_EPISODE = """
+def eligible_episode(*, previous_session: bool = False) -> str:
+    # A dated transcript can mention relationships which had already ended.
+    # Require both the effective end and recorded expiry before the first quoted
+    # message. An expiry recorded later can be a retroactive correction.
+    already_closed = (
+        """
+                WHEN CASE WHEN r.invalid_at IS NULL OR r.expired_at IS NULL THEN false
+                    ELSE localdatetime({datetime:r.invalid_at}) <
+                            localdatetime({datetime:datetime({epochMillis:$start})})
+                        AND localdatetime({datetime:r.expired_at}) <
+                            localdatetime({datetime:datetime({epochMillis:$start})})
+                    END THEN false
+    """
+        if previous_session
+        else ""
+    )
+    return (
+        """
 WHERE e.group_id = $user AND e.source = 'message'
     AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN false
         ELSE correction_cutoff IS NULL OR
@@ -55,6 +73,9 @@ WHERE e.group_id = $user AND e.source = 'message'
         // A relationship already ended when originally reported is historical evidence.
         WHERE e.uuid IN r.episodes
             AND CASE WHEN coalesce(e.valid_at,e.created_at) IS NULL THEN true
+"""
+        + already_closed
+        + """
                 WHEN r.invalid_at IS NULL THEN r.expired_at IS NOT NULL
                 WHEN localdatetime({datetime:r.invalid_at}) > localdatetime() THEN false
                 WHEN localdatetime({datetime:r.invalid_at}) >
@@ -67,6 +88,10 @@ WHERE e.group_id = $user AND e.source = 'message'
                 END
     }
 """
+    )
+
+
+ELIGIBLE_EPISODE = eligible_episode()
 
 _EPISODE_SEARCH = (
     """
