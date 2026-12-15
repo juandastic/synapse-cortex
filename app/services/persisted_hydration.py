@@ -70,20 +70,36 @@ class PersistedHydration:
         user = job["user"]
         edges, head, stats = await self.store.select(user)
         candidates = self.compiler.fact_candidates(edges)
-        if not candidates and (head or stats.entity_count or stats.relationship_count):
+        session_text, sessions = self.compiler.session_section(await self.store.syntheses(user))
+        if (
+            not candidates
+            and not sessions
+            and (head or stats.entity_count or stats.relationship_count)
+        ):
             raise UnsupportedArchive("No active graph facts; preserving classic hydration")
         with posthog_user_context(user):
             priorities, proposals = await prioritize(candidates, self.compiler.llm)
             # Group only facts that fit; final headings may trim whole low-priority facts again.
             _, retained = self.compiler.render(
-                apply_plan(candidates, {"priority_ids": priorities}), edges, stats
+                apply_plan(candidates, {"priority_ids": priorities}),
+                edges,
+                stats,
+                session_text=session_text,
             )
             plan = await organize(retained, self.compiler.llm, proposals)
         plan["priority_ids"] = priorities
         retained_ids = {f["id"] for f in retained}
         records = [r for r in apply_plan(candidates, plan) if r["id"] in retained_ids]
-        result, _ = self.compiler.render(records, edges, stats)
-        if candidates and not result.compilation_text:
+        result, _ = self.compiler.render(records, edges, stats, session_text=session_text)
+        result.metadata.included_episode_ids = list(
+            dict.fromkeys(
+                [
+                    *result.metadata.included_episode_ids,
+                    *(part for row in sessions for part in row["parts"]),
+                ]
+            )
+        )
+        if candidates and not result.metadata.included_edge_ids:
             raise ValueError("Compilation budget omitted every available fact")
         dependencies = {
             e["uuid"]: fact_hash(e) for e in edges if e["uuid"] in result.metadata.included_edge_ids
@@ -101,6 +117,7 @@ class PersistedHydration:
             job,
             result,
             dependencies=dependencies,
+            sessions=sessions,
             head=head,
         )
 

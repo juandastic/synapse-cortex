@@ -141,3 +141,16 @@ async def test_hydration_outage_does_not_prevent_classic_memory_correction(kind)
         await service._correct_graph(item, "owner", "Spanish")
     graph.add_episode.assert_awaited_once()
     assert callback.await_count == 2
+
+
+async def test_unvalidated_session_brief_cannot_reuse_provider_cache():
+    from app.services.hydration_compiler import SESSION_HEADER
+
+    service = HydrationService(None)
+    service.persisted = SimpleNamespace(
+        store=SimpleNamespace(chat_read=AsyncMock(side_effect=TimeoutError()))
+    )
+    req = request()
+    req.compilation += "\n" + SESSION_HEADER + "\nSensitive brief"
+    assert await service.refresh_chat_compilation(req)
+    assert req.compilation is None and req.cache_name is None

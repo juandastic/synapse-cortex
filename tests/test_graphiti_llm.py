@@ -537,3 +537,27 @@ async def test_hydration_limits_provider_call_duration(monkeypatch):
         compiler.fact_candidates([dict(uuid="fact", fact="Martina es mi sobrina.")]), compiler.llm
     )
     assert not plan["records"]
+
+
+async def test_full_session_prompts_stay_out_of_analytics(make_client, analytics):
+    from app.services.session_synthesis import Synthesis
+
+    def handler(request):
+        assert "Original private message" in json.loads(request.content)["messages"][-1]["content"]
+        return httpx.Response(
+            200,
+            json=completion(
+                dict(brief="Private brief", reasoning="Private reasoning", contributions=[])
+            ),
+        )
+
+    client = make_client(handler)
+    response = await client.generate_response(
+        [Message(role="user", content="Original private message")],
+        response_model=Synthesis,
+        prompt_name="ingestion.session_synthesis",
+    )
+    assert response["brief"] == "Private brief"
+    props = analytics.capture.call_args.kwargs["properties"]
+    assert "private" not in str(props).lower()
+    assert props["$ai_input_tokens"] == 10

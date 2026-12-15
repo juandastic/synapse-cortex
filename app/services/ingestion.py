@@ -36,6 +36,7 @@ from app.services.attachment_evidence import extract_documents
 from app.services.continuity import index_episode
 from app.services.episode_recall import bounded_user_turns
 from app.services.job_store import complete_job, create_job, fail_job, get_job
+from app.services.session_synthesis import store_synthesis, synthesize
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,7 @@ logger = logging.getLogger(__name__)
 MIN_MESSAGES = 1
 MIN_TOTAL_CHARS = 5
 
-# Assistant messages beyond this limit are truncated before sending to Graphiti.
+# Stable partition sizes and fallback if synthesis is unavailable.
 # User messages carry the signal (personal details, decisions, experiences);
 # assistant responses are verbose and add noise to entity extraction.
 ASSISTANT_TRUNCATE_LIMIT = 300
@@ -66,7 +67,9 @@ EPISODE_EXTRACTION_INSTRUCTIONS = (
     "episode. Preserve changes in ability, goals, recurring experiences and corrections "
     "with their concrete context. Attribute perceptions, emotions, and uncertainty to the speaker. Do not turn "
     "suggestions or interpretations by Assistant into facts about the User. In fact text, "
-    "preserve the speaker's temporal wording for past events. Use an exact event date in the "
+    "retain a jointly developed idea only as an attributed working hypothesis when the user "
+    "engages with it. Respect later corrections and rejections. Never infer agreement. "
+    "For dates, preserve the speaker's temporal wording for past events. Use an exact event date in the "
     "fact only if the user explicitly supplied it. Populate validity timestamps for current "
     "or ongoing facts as prescribed by the graph timestamp rules. Returning no relations is "
     "valid when the episode provides no evidence."
@@ -78,7 +81,7 @@ SUMMARY_PROMPT = (
     "durable user preferences, dislikes, or adverse reactions, decisions made, and important "
     "insights. Prioritize the user's own corrections, recurring patterns, what changed, "
     "what is still hard, and the purpose behind decisions. Attribute preferences and reactions to the user rather than assistant "
-    "suggestions. Be factual and concise. Return the summary in the requested JSON schema."
+    "suggestions. Keep proposed explanations explicitly tentative and attributed. Be factual and concise. Return the summary in the requested JSON schema."
 )
 
 # Cap input to the summarization call to control cost
@@ -100,10 +103,12 @@ class IngestionService:
         model: str,
         hydration_changed=None,
         *,
+        synthesis_llm=None,
         vision=None,
         vision_primary=None,
         vision_failover=None,
     ):
+        self.synthesis_llm = synthesis_llm
         self.vision_primary = vision_primary
         self.vision_failover = vision_failover
         self.vision = vision
@@ -161,10 +166,8 @@ class IngestionService:
         ) as span:
             start = time.monotonic()
             message_chunks = self._chunk_messages(request.messages)
-            formatted_chunks = [
-                self._format_messages_for_graphiti(chunk) for chunk in message_chunks
-            ]
-            episode_content = "\n\n".join(formatted_chunks)
+            episode_content = ""
+            parts = []
             total_chunks = len(message_chunks)
             committed_chunks = 0
             skipped_chunks = 0
@@ -176,9 +179,19 @@ class IngestionService:
             end_timestamp_seconds = request.metadata.sessionEndedAt / 1000
             try:
                 start_time = time.monotonic()
-                for idx, (chunk_messages, chunk_content) in enumerate(
-                    zip(message_chunks, formatted_chunks, strict=True)
-                ):
+                with posthog_user_context(request.userId, posthog_trace_id, request.sessionId):
+                    synthesis = await synthesize(self.synthesis_llm, request.messages)
+                summaries = (
+                    {c.turn: c.summary for c in synthesis.contributions} if synthesis else None
+                )
+                offset = 0
+                for idx, chunk_messages in enumerate(message_chunks):
+                    chunk_content = self._format_messages_for_graphiti(
+                        chunk_messages, summaries, offset
+                    )
+                    offset += len(chunk_messages)
+                    if len(episode_content) < 2000:
+                        episode_content += chunk_content[:2000] + "\n\n"
                     episode_name = (
                         f"session_{request.sessionId}"
                         if total_chunks == 1
@@ -190,6 +203,7 @@ class IngestionService:
                             f"Skipping already-ingested episode {episode_name} "
                             f"({existing_uuid}) for user {request.userId}"
                         )
+                        parts.append(existing_uuid)
                         skipped_chunks += 1
                         last_episode_id = existing_uuid
                         continue
@@ -245,6 +259,7 @@ class IngestionService:
                     total_edges += len(result.edges)
                     if result.episode:
                         last_episode_id = result.episode.uuid
+                        parts.append(last_episode_id)
                         await self._finalize_episode_evidence(
                             episode_uuid=result.episode.uuid,
                             user_id=request.userId,
@@ -265,6 +280,24 @@ class IngestionService:
                 if failed_chunks > 0:
                     raise last_error or RuntimeError("One or more episode chunks failed")
 
+                saved = False
+                if synthesis and len(parts) == total_chunks and parts:
+                    try:
+                        with posthog_user_context(
+                            request.userId, posthog_trace_id, request.sessionId
+                        ):
+                            saved = await asyncio.wait_for(
+                                store_synthesis(
+                                    self.graphiti,
+                                    request.userId,
+                                    parts,
+                                    synthesis,
+                                    start=min(m.timestamp for m in request.messages),
+                                ),
+                                timeout=25,
+                            )
+                    except Exception:
+                        logger.warning("Could not save session synthesis, keeping episode evidence")
                 elapsed_ms = (time.monotonic() - start_time) * 1000
 
                 logger.info(
@@ -294,7 +327,11 @@ class IngestionService:
                     posthog_trace_id,
                     name="ingestion",
                     session_id=request.sessionId,
-                    properties={"pipeline": "ingestion", "chunks": total_chunks},
+                    properties={
+                        "pipeline": "ingestion",
+                        "chunks": total_chunks,
+                        "session_synthesis_saved": saved,
+                    },
                 )
                 capture_span(
                     request.userId,
@@ -305,7 +342,7 @@ class IngestionService:
                     duration_ms=elapsed_ms,
                 )
 
-                if committed_chunks > 0 or skipped_chunks == 0:
+                if committed_chunks > 0 or skipped_chunks == 0 or saved:
                     await self._notify_hydration_changed(request.userId)
                 complete_job(
                     job_id,
@@ -466,12 +503,7 @@ class IngestionService:
         return f"{head}{marker}{tail}"
 
     async def _summarize_episode(self, episode_content: str) -> str | None:
-        """Generate a concise summary from the already-formatted episode text.
-
-        Reuses the output of _format_messages_for_graphiti (which already has
-        truncated assistant messages), bounded to SUMMARY_INPUT_LIMIT chars.
-        Returns None on failure.
-        """
+        """Summarize the bounded Graphiti input, with speaker labels intact."""
         text = self._bound_summary_input(episode_content)
         try:
             response = await self.graphiti.llm_client.generate_response(
@@ -535,13 +567,21 @@ class IngestionService:
             content = content[:ASSISTANT_TRUNCATE_LIMIT] + "..."
         return f"Assistant: {content}"
 
-    def _format_messages_for_graphiti(self, messages: list[IngestMessage]) -> str:
-        """Format messages into a single episode body for Graphiti.
-
-        Assistant messages are truncated to reduce noise — user messages
-        carry the valuable memory signal (personal details, decisions, experiences).
-        """
-        return "\n\n".join(self._format_message_for_graphiti(msg) for msg in messages)
+    def _format_messages_for_graphiti(
+        self, messages: list[IngestMessage], summaries=None, offset=0
+    ) -> str:
+        lines = []
+        for turn, msg in enumerate(messages, offset + 1):
+            if msg.role == "assistant" and summaries is not None:
+                if turn in summaries:
+                    lines.append(f"Assistant (summary, unverified): {summaries[turn]}")
+                elif len(msg.content) <= ASSISTANT_TRUNCATE_LIMIT:
+                    lines.append(self._format_message_for_graphiti(msg))
+            else:
+                lines.append(self._format_message_for_graphiti(msg))
+        if messages and not lines:
+            return self._format_message_for_graphiti(messages[0])
+        return "\n\n".join(lines)
 
     def _group_turn_blocks(self, messages: list[IngestMessage]) -> list[list[IngestMessage]]:
         """Group each user message with its immediate assistant reply(s) so chunks split cleanly."""

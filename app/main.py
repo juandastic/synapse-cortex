@@ -169,6 +169,7 @@ async def lifespan(app: FastAPI):
         graphiti,
         settings.graphiti_model,
         persisted.changed,
+        synthesis_llm=hydration_llm,
         vision=raw_genai_client,
         vision_primary=primary_raw_genai_client,
         vision_failover=gemini_failover,

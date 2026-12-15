@@ -4,9 +4,10 @@ import json
 from dataclasses import asdict
 from uuid import uuid4
 
-from app.services.hydration_compiler import COMPILER_VERSION, fact_hash
+from app.services.hydration_compiler import COMPILER_VERSION, digest, fact_hash
 from app.services.hydration_result import CompilationMetadata, GraphStats, HydrationResult
 from app.services.hydration_selection import HEAD_QUERY, VALIDATE_QUERY, select
+from app.services.session_synthesis import BRIEF_QUERY
 
 DELETE_HYDRATION_QUERY = """
 MATCH (n {user_id:$user})
@@ -34,6 +35,15 @@ class HydrationStore:
 
     async def select(self, user):
         return await select(self, user)
+
+    async def syntheses(self, user, ids=None):
+        return await self.rows(BRIEF_QUERY, user=user, ids=ids)
+
+    async def validate_sessions(self, user, hashes):
+        if not hashes:
+            return True
+        rows = await self.syntheses(user, list(hashes))
+        return {row["id"]: digest(row) for row in rows} == hashes
 
     async def validate(self, user, dependencies):
         rows = await self.rows(VALIDATE_QUERY, user=user, ids=list(dependencies))
@@ -90,7 +100,7 @@ class HydrationStore:
             RETURN n.hydration_revision AS revision,n.hydration_result IS NOT NULL AS available,
             CASE WHEN $revision IS NULL OR n.hydration_revision<>$revision
                 THEN n.hydration_result ELSE null END AS payload,
-            n.hydration_compiler AS compiler,
+            n.hydration_compiler AS compiler,n.hydration_sessions AS sessions,
             n.hydration_cache_name AS cache_name,n.hydration_cache_model AS cache_model,
             n.hydration_cache_expires_at AS cache_expires
             """,
@@ -102,6 +112,11 @@ class HydrationStore:
         if not rows[0]["available"]:
             return "revoked", None
         row = rows[0]
+        if row.get("sessions") and not await self.validate_sessions(
+            user, json.loads(row["sessions"])
+        ):
+            await self.discard(user, row["revision"])
+            return "revoked", None
         if row["revision"] == revision:
             return "unchanged", None
         if row.get("compiler") != COMPILER_VERSION:
@@ -157,7 +172,9 @@ class HydrationStore:
         payload = await self.current(user)
         if payload is None or payload["compiler"] != COMPILER_VERSION:
             return None
-        if not await self.validate(user, payload["deps"]):
+        if not await self.validate(user, payload["deps"]) or not await self.validate_sessions(
+            user, payload.get("sessions")
+        ):
             await self.discard(user, payload["result"]["metadata"]["compilation_revision"])
             return None
         if payload["head_episode"] != await self.head(user):
@@ -218,13 +235,17 @@ class HydrationStore:
             terminal=terminal,
         )
 
-    async def publish(self, job, result, *, dependencies, head):
+    async def publish(self, job, result, *, dependencies, head, sessions=()):
+        hashes = {row["id"]: digest(row) for row in sessions}
+        if not await self.validate_sessions(job["user"], hashes):
+            return False
         revision = str(uuid4())
         result.metadata.compilation_revision = revision
         payload = json.dumps(
             {
                 "compiler": COMPILER_VERSION,
                 "deps": dependencies,
+                **({"sessions": hashes} if hashes else {}),
                 "head_episode": head,
                 "result": asdict(result),
             },
@@ -236,7 +257,7 @@ class HydrationStore:
         SET n.hydration_lock=coalesce(n.hydration_lock,0)+1
         WITH n WHERE n.hydration_generation=$generation
           AND n.hydration_lease_until>timestamp()
-        SET n.hydration_payload=$payload,n.hydration_dirty=false,
+        SET n.hydration_payload=$payload,n.hydration_dirty=false,n.hydration_sessions=$sessions,
             n.hydration_result=$result,n.hydration_compiler=$compiler,
             n.hydration_revision=$revision,n.hydration_updated_at=datetime(),
             n.hydration_attempts=0,n.hydration_failed_generation=null,
@@ -247,6 +268,7 @@ class HydrationStore:
             **job,
             revision=revision,
             payload=payload,
+            sessions=json.dumps(hashes) if hashes else None,
             result=json.dumps(asdict(result), ensure_ascii=False),
             compiler=COMPILER_VERSION,
             cache_name=result.provider_cache_name,

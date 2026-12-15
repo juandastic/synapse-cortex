@@ -4,8 +4,7 @@ import json
 import re
 import unicodedata
 
-from app.services.continuity import _CORRECTION
-from app.services.episode_recall import ELIGIBLE_EPISODE, episode_query_terms
+from app.services.episode_recall import CORRECTION_CUTOFF, ELIGIBLE_EPISODE, episode_query_terms
 
 _NAME = re.compile(
     r"\b(?i:a|de|para|sobre|con|por|for|about|with|to)\s+([A-ZÁÉÍÓÚÑ][a-záéíóúñ]{2,})\b"
@@ -112,7 +111,7 @@ def mentions(text, name):
 # Search in episode evidence, not just edges. Allow an exact subject or document
 # match even when embedding similarity is below the generic continuity threshold.
 _QUERY = (
-    _CORRECTION
+    CORRECTION_CUTOFF
     + """
 MATCH (e:Episodic {group_id:$user,source:'message'})
 WITH correction_cutoff,e,coalesce(e.recall_user_turns,[]) + [coalesce(e.summary,'')] AS sources

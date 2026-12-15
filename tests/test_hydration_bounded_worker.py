@@ -26,6 +26,7 @@ def setup(edges=None):
         ]
     )
     store = SimpleNamespace(
+        syntheses=AsyncMock(return_value=[]),
         select=AsyncMock(return_value=(edges, "ep", GraphStats(2, len(edges)))),
         current=AsyncMock(return_value=None),
         validate=AsyncMock(return_value=True),
@@ -219,3 +220,19 @@ async def test_core_can_be_deleted_and_regenerated_without_carrying_previous_dec
     inputs = [json.loads(c.args[0][-1].content) for c in llm.generate_response.await_args_list]
     assert inputs[0] == inputs[2] and set(inputs[0]) == {"facts"}
     assert inputs[1] == inputs[3] and set(inputs[1]) == {"facts"}
+
+
+async def test_session_briefs_share_the_existing_budget_and_only_selected_parts_are_published():
+    service, store, _ = setup()
+    service.compiler.char_budget = 9000
+    store.syntheses.return_value = [
+        dict(id=str(i), date="2026-12-15", parts=[f"p{i}"], brief=str(i) + "x" * 250)
+        for i in range(12)
+    ]
+    assert await service.build(dict(user="owner"))
+    call = store.publish.await_args
+    result = call.args[1]
+    assert len(call.kwargs["sessions"]) == 1
+    assert result.metadata.included_episode_ids == ["ep", "p0"]
+    assert "Julia" in result.compilation_text and "0xxx" in result.compilation_text
+    assert len(result.compilation_text) <= service.compiler.char_budget

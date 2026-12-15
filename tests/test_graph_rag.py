@@ -188,7 +188,10 @@ async def test_short_followup_keeps_graph_context_out_of_episode_search():
     await maybe_run_graph_rag(request, graph)
 
     assert "boda" in graph.search_.await_args.args[0]
-    episode_query = graph.driver.execute_query.await_args.kwargs["query"]
+    calls = graph.driver.execute_query.await_args_list
+    episode_query = next(call.kwargs["query"] for call in calls if "query" in call.kwargs)
+    for call in calls:
+        assert not {"boda", "familia"}.intersection(call.kwargs.get("terms", []))
     assert "boda" not in episode_query
     assert "familia" not in episode_query
     assert "vuelo" in episode_query

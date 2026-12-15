@@ -371,3 +371,121 @@ async def test_resubmit_skips_already_ingested_chunks(ingest_request):
     job = get_job(ingest_request.jobId)
     assert job.status == "completed"
     assert job.episode_id == "new-part-2"
+
+
+@pytest.mark.parametrize("failure", [None, "luna", "storage"])
+async def test_session_synthesis_uses_originals_validates_sources_and_keeps_graph_on_failure(
+    ingest_request, monkeypatch, failure
+):
+    import json
+
+    monkeypatch.setattr(
+        "app.services.session_synthesis.tiktoken.get_encoding",
+        lambda _: SimpleNamespace(encode_ordinary=lambda s: s),
+    )
+    original = "Mi explicación previa. " * 80 + "Podría deberse al viento."
+    revised = "Notas. " * 130 + "La alternativa es la humedad, pendiente de medir."
+    ingest_request.messages = [
+        IngestMessage(role=role, content=body, timestamp=1000 + i)
+        for i, (role, body) in enumerate(
+            [
+                ("user", "Primer mensaje. " * 250),
+                ("assistant", original),
+                ("user", "Lo descarté. " * 300),
+                ("assistant", revised),
+            ]
+        )
+    ]
+    ingest_request.messages[0].images = ["private-image-url"]
+    luna = SimpleNamespace(
+        generate_response=AsyncMock(
+            return_value={
+                "brief": "Revisar la hipótesis.",
+                "reasoning": "Se descartó el viento. Queda por medir la humedad.",
+                "contributions": [
+                    dict(turn=1, summary="Invented user evidence", quote="Primer mensaje."),
+                    dict(turn=2, summary="Propuso el viento.", quote="A fabricated quote"),
+                    dict(
+                        turn=4,
+                        summary="Propuso estudiar la humedad.",
+                        quote="La alternativa es la humedad, pendiente de medir.",
+                    ),
+                    dict(turn=99, summary="Invalid turn", quote="Another quote"),
+                ],
+            }
+        )
+    )
+    if failure == "luna":
+        luna.generate_response.side_effect = TimeoutError()
+    db = SimpleNamespace(execute_query=AsyncMock(return_value=([{"id": "ep2"}], None, None)))
+    if failure == "storage":
+        db.execute_query.side_effect = TimeoutError()
+    graph = SimpleNamespace(
+        driver=db,
+        add_episode=AsyncMock(
+            side_effect=[
+                SimpleNamespace(nodes=[], edges=[], episode=SimpleNamespace(uuid=f"ep{i}"))
+                for i in (1, 2)
+            ]
+        ),
+        llm_client=SimpleNamespace(generate_response=AsyncMock(return_value={"summary": "Digest"})),
+    )
+    changed = AsyncMock()
+    service = IngestionService(graph, "model", changed, synthesis_llm=luna)
+    create_job(ingest_request.jobId, ingest_request.userId, ingest_request.sessionId)
+    await service._process_background(ingest_request.jobId, ingest_request)
+    assert get_job(ingest_request.jobId).status == "completed"
+    changed.assert_awaited_once_with("owner")
+    payload = luna.generate_response.await_args.args[0][-1].content
+    assert "private-image-url" not in payload
+    assert [t["text"] for t in json.loads(payload)["turns"]] == [
+        m.content for m in ingest_request.messages
+    ]
+    first, second = [call.kwargs["episode_body"] for call in graph.add_episode.await_args_list]
+    assert (
+        ingest_request.messages[0].content in first and ingest_request.messages[2].content in second
+    )
+    if failure == "luna":
+        assert original[:300] + "..." in first
+        db.execute_query.assert_not_awaited()
+        return
+    assert "Invented user evidence" not in first
+    assert "Propuso el viento." in first and "Propuso estudiar la humedad." in second
+    assert "unverified" in second
+    saved = db.execute_query.await_args.kwargs
+    assert saved["parts"] == ["ep1", "ep2"] and saved["anchor"] == "ep2"
+    assert saved["quotes"] == ["#4: La alternativa es la humedad, pendiente de medir."]
+
+
+async def test_synthesis_carries_the_previous_account_forward_without_renumbering(monkeypatch):
+    import json
+
+    from app.services import session_synthesis
+
+    monkeypatch.setattr(
+        session_synthesis.tiktoken,
+        "get_encoding",
+        lambda _: SimpleNamespace(encode_ordinary=lambda s: [1]),
+    )
+    monkeypatch.setattr(session_synthesis, "WINDOW_TOKENS", 6)
+    llm = SimpleNamespace(
+        generate_response=AsyncMock(
+            side_effect=[
+                dict(brief="Initial", reasoning="First account", contributions=[]),
+                dict(
+                    brief="Updated",
+                    reasoning="Latest revision",
+                    contributions=[dict(turn=4, summary="New interpretation", quote="")],
+                ),
+            ]
+        )
+    )
+    messages = [
+        IngestMessage(role=role, content=f"turn {i}", timestamp=i)
+        for i, role in enumerate(["user", "assistant"] * 2)
+    ]
+    result = await session_synthesis.synthesize(llm, messages)
+    assert result.reasoning == "Latest revision" and result.contributions[0].turn == 4
+    payload = json.loads(llm.generate_response.await_args.args[0][-1].content)
+    assert payload["previous"] == "First account"
+    assert [t["turn"] for t in payload["turns"]] == [3, 4]

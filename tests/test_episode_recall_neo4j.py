@@ -378,3 +378,89 @@ async def test_previous_session_correction_and_retired_chunk(monkeypatch):
             assert not await verified_previous_session(request, graph)
         finally:
             await neo.execute_query("MATCH (n {group_id:$u}) DETACH DELETE n", u=owner)
+
+
+@pytest.mark.parametrize("change", ["deleted", "other_owner", "retired", "corrected", "during"])
+async def test_session_recall_and_published_brief_require_every_source(change):
+    from unittest.mock import AsyncMock
+
+    from app.services.continuity import recall_continuity
+    from app.services.hydration_compiler import HydrationCompiler
+    from app.services.hydration_store import HydrationStore
+    from app.services.persisted_hydration import PersistedHydration
+    from app.services.session_synthesis import Contribution, Synthesis, store_synthesis
+
+    owner, other = uuid4().hex, uuid4().hex
+    start = int((datetime.now(UTC) - timedelta(days=2)).timestamp() * 1000)
+    parts = [owner + "1", owner + "2"]
+    synthesis = Synthesis(
+        brief="Hipótesis del vivero por comprobar.",
+        reasoning="El usuario descartó el sol. El asistente propuso investigar el cortavientos.",
+        contributions=[
+            Contribution(
+                turn=4, summary="Humedad provisional.", quote="Posible efecto de la humedad."
+            )
+        ],
+    )
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{int(_PORT)}") as neo:
+        graph = SimpleNamespace(
+            driver=neo, embedder=SimpleNamespace(create=AsyncMock(return_value=[1.0, 0.0]))
+        )
+        store = HydrationStore(neo)
+        try:
+            await neo.execute_query(
+                """
+                UNWIND $parts AS id
+                CREATE (:Episodic {uuid:id,group_id:$owner,source:'message',
+                    valid_at:datetime()-duration('P1D'),created_at:datetime()-duration('P1D'),entity_edges:[]})
+                """,
+                parts=parts,
+                owner=owner,
+            )
+            assert not await store_synthesis(graph, other, parts, synthesis, start=start)
+            assert not await store_synthesis(
+                graph, owner, ["missing", parts[-1]], synthesis, start=start
+            )
+            assert await store_synthesis(graph, owner, parts, synthesis, start=start)
+            assert not await store_synthesis(graph, owner, parts, synthesis, start=start)
+            assert not await store.syntheses(other)
+            service = PersistedHydration(store, HydrationCompiler(None))
+            await store.request(owner)
+            assert await service.run_one(owner)
+            result = await store.read(owner)
+            assert result and synthesis.brief in result.compilation_text
+            assert result.metadata.included_episode_ids == parts
+            assert synthesis.reasoning not in result.compilation_text
+            assert "humedad" not in result.compilation_text
+            revision = result.metadata.compilation_revision
+            assert await store.chat_read(owner, revision) == ("unchanged", None)
+            assert not await recall_continuity(graph, other, "mi casa verde", "", {})
+            assert synthesis.reasoning in await recall_continuity(
+                graph, owner, "mi casa verde", "", {}
+            )
+            graph.embedder = None
+            assert not await recall_continuity(graph, owner, "otras cosas distintas", "", {})
+            out = await recall_continuity(graph, owner, "cortavientos", "", {})
+            assert synthesis.reasoning in out and "assistant excerpts" in out and "#4" in out
+            query = {
+                "during": """CREATE (:Episodic {group_id:$owner,source:'text',
+                    name:'notion_correction',created_at:datetime()-duration('PT36H')})""",
+                "deleted": "MATCH (p:Episodic {uuid:$part}) DELETE p",
+                "other_owner": "MATCH (p:Episodic {uuid:$part}) SET p.group_id=$other",
+                "retired": """MATCH (p:Episodic {uuid:$part}) SET p.entity_edges=[$part]
+                   CREATE (:Entity {group_id:$owner})-[:RELATES_TO {uuid:$part,
+                     group_id:$owner,episodes:[$part],expired_at:datetime()}]->(:Entity {group_id:$owner})""",
+                "corrected": """CREATE (:Episodic {group_id:$owner,source:'text',
+                    name:'user_memory_correction',created_at:datetime()})""",
+            }[change]
+            await neo.execute_query(query, part=parts[0], owner=owner, other=other)
+            assert not await recall_continuity(graph, owner, "cortavientos", "", {})
+            assert not await store.syntheses(owner)
+            assert await store.chat_read(owner, revision) == ("revoked", None)
+            assert not await store.read(owner)
+        finally:
+            await neo.execute_query(
+                "MATCH (n) WHERE n.group_id IN [$owner,$other] OR n.user_id=$owner DETACH DELETE n",
+                owner=owner,
+                other=other,
+            )

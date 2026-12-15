@@ -11,8 +11,9 @@ from graphiti_core.llm_client.config import ModelSize
 from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
 
-from app.services.episode_recall import ELIGIBLE_EPISODE, episode_query_terms
+from app.services.episode_recall import CORRECTION_CUTOFF, ELIGIBLE_EPISODE, episode_query_terms
 from app.services.prompt_context import CONTINUITY_HEADER
+from app.services.session_synthesis import SESSION_SEARCH
 
 logger = logging.getLogger(__name__)
 
@@ -105,16 +106,8 @@ async def index_episode(graph, user, episode_id, summary, turns, *, apply, docum
 
 # Test eligibility again on every read. Never quote a mixed, partially invalidated
 # episode. Independently valid relationships can still be selected below.
-_CORRECTION = """
-CALL {
- MATCH (c:Episodic {group_id:$user, source:'text'})
- WHERE c.name IN ['user_memory_correction','notion_correction']
- RETURN max(CASE WHEN c.created_at IS NULL THEN localdatetime()
-                 ELSE localdatetime({datetime:c.created_at}) END) AS correction_cutoff
-}
-"""
 _ELIGIBLE = (
-    _CORRECTION
+    CORRECTION_CUTOFF
     + """
 MATCH (e:Episodic {group_id:$user,source:'message'})
 """
@@ -149,7 +142,7 @@ CALL {
    left(toString(r.created_at),10) AS date, [] AS quotes, [] AS kinds, [] AS documents
  UNION ALL
 """
-    + _CORRECTION
+    + CORRECTION_CUTOFF
     + """
  MATCH (e:Episodic {group_id:$user,source:'message'})
  WITH correction_cutoff,e,e.continuity_v1 AS embedding
@@ -168,6 +161,10 @@ CALL {
  RETURN e.group_id AS owner,'episode' AS kind,left(e.summary,600) AS text,score,
    left(toString(coalesce(e.valid_at,e.created_at)),10) AS date,
    e.continuity_quotes AS quotes,e.continuity_kinds AS kinds,e.attachment_evidence AS documents
+ UNION ALL
+"""
+    + SESSION_SEARCH
+    + """
 }
 RETURN owner,kind,text,score,date,quotes,kinds,documents ORDER BY score DESC
 """
@@ -202,7 +199,38 @@ def search_phrases(current, previous):
 
 async def recall_continuity(graph, user, current, previous, stats):
     phrases = search_phrases(current, previous)
-    if not phrases or not getattr(graph, "embedder", None):
+    # Generic words about the discussion itself are not a topic match.
+    terms = sorted(
+        {word for word in episode_query_terms(current[:1500]) if len(word) >= 5}
+        - {
+            "conversacion",
+            "explicacion",
+            "hipotesis",
+            "asistente",
+            "usuario",
+            "usuaria",
+            "anterior",
+            "pregunta",
+            "respuesta",
+            "conclusion",
+            "provisional",
+            "recordar",
+            "retomar",
+            "retomemos",
+            "pendiente",
+            "posibilidad",
+            "propuesta",
+            "conversation",
+            "assistant",
+            "hypothesis",
+            "discussion",
+            "explanation",
+        }
+    )
+    if not getattr(graph, "embedder", None):
+        phrases = []
+    lexical = len(terms) >= 2 or any(len(t) >= 10 for t in terms)
+    if not phrases and not lexical:
         return ""
 
     start = time.monotonic()
@@ -216,13 +244,19 @@ async def recall_continuity(graph, user, current, previous, stats):
             raise result
         else:
             vectors.append(result)
-    if not vectors:
+    if not vectors and not lexical:
         return ""
     try:
         # Use the same driver/provider deadlines as the other memory searches.
         # Run both probes in one scan, including facts already buried in a large compilation.
         rows, _, _ = await graph.driver.execute_query(
-            _SEARCH, user=user, vecs=vectors, fact_min=0.825, episode_min=0.815, routing_="r"
+            _SEARCH if vectors else SESSION_SEARCH,
+            user=user,
+            terms=terms,
+            vecs=vectors,
+            fact_min=0.825,
+            episode_min=0.815,
+            routing_="r",
         )
     except Exception:
         stats["continuity_error"] = True
@@ -236,7 +270,13 @@ async def recall_continuity(graph, user, current, previous, stats):
             continue
         kind = row["kind"]
         value = row["text"] or ""
-        if kind == "episode" and row["quotes"]:
+        if kind == "session":
+            label = "Joint discussion (provisional, check corrections)"
+            if row["quotes"]:
+                value += "\nEarlier assistant excerpts (unverified): " + " | ".join(row["quotes"])
+        elif not vectors:
+            continue
+        elif kind == "episode" and row["quotes"]:
             value = " | ".join(
                 f"{k}: {v}" for k, v in zip(row["kinds"], row["quotes"], strict=True)
             )

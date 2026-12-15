@@ -24,6 +24,7 @@ from app.core.observability import (
     set_span_attributes,
 )
 from app.services.cache_manager import IMPLICIT_CACHE_ONLY_MODELS
+from app.services.hydration_compiler import SESSION_HEADER
 from app.services.hydration_result import GraphStats, HydrationResult
 from app.services.hydration_v2 import HydrationV2Engine
 
@@ -110,14 +111,18 @@ class HydrationService:
                 self.persisted.store.chat_read(request.user_id, old_revision), timeout=0.25
             )
         except Exception:
-            # An unavailable graph is not evidence that the client's snapshot
-            # was revoked. Preserve the existing cached-memory availability.
-            return False
+            # A synthesis depends on multiple original episodes. Never reuse
+            # that cached text if its eligibility could not be checked.
+            if SESSION_HEADER not in request.compilation:
+                return False
+            state, published = "revoked", None
         from dataclasses import asdict
 
         from app.schemas.models import CompilationMetadataResponse
 
-        if state in {"revoked", "absent"} and old_revision:
+        if state in {"revoked", "absent"} and (
+            old_revision or SESSION_HEADER in request.compilation
+        ):
             request.compilation = None
             request.cache_name = None
             # Retrieval can still supply current active facts. Never rebuild

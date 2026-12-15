@@ -91,6 +91,15 @@ WHERE e.group_id = $user AND e.source = 'message'
     )
 
 
+CORRECTION_CUTOFF = """
+CALL {
+ MATCH (c:Episodic {group_id:$user, source:'text'})
+ WHERE c.name IN ['user_memory_correction','notion_correction']
+ RETURN max(CASE WHEN c.created_at IS NULL THEN localdatetime()
+                 ELSE localdatetime({datetime:c.created_at}) END) AS correction_cutoff
+}
+"""
+
 ELIGIBLE_EPISODE = eligible_episode()
 
 _EPISODE_SEARCH = (

@@ -8,8 +8,7 @@ from datetime import UTC, datetime
 import tiktoken
 
 from app.schemas.models import ChatCompletionRequest, PreviousSession
-from app.services.continuity import _CORRECTION
-from app.services.episode_recall import eligible_episode
+from app.services.episode_recall import CORRECTION_CUTOFF, eligible_episode
 
 logger = logging.getLogger(__name__)
 TOKEN_LIMIT = 2000
@@ -17,7 +16,7 @@ TOKEN_LIMIT = 2000
 # A correction can arrive after the messages but before their delayed ingestion.
 # Apply the cutoff to the messages themselves, then check all chunks for retired facts.
 _CHECK = (
-    _CORRECTION
+    CORRECTION_CUTOFF
     + """
 OPTIONAL MATCH (s:Episodic {group_id:$user, source:'message'})
 WHERE s.name=$name OR s.name STARTS WITH $prefix
