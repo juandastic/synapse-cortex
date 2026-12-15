@@ -310,3 +310,57 @@ async def test_existing_index_gets_missing_document_and_matches_accents():
                 assert "TOMOGRAFIA" in await recall_case(neo, owner, [query], None, {})
         finally:
             await neo.execute_query("MATCH (n {group_id:$owner}) DETACH DELETE n", owner=owner)
+
+
+async def test_previous_session_correction_and_retired_chunk(monkeypatch):
+    from app.schemas.models import ChatCompletionRequest
+    from app.services.previous_session import verified_previous_session
+
+    owner = uuid4().hex
+    now = datetime.now(UTC)
+    request = ChatCompletionRequest(
+        user_id=owner,
+        session_id="active",
+        messages=[],
+        previous_session={
+            "session_id": "before",
+            "exchanges": [
+                {
+                    "at_ms": int((now - timedelta(hours=4)).timestamp() * 1000),
+                    "user": "Old",
+                    "assistant": "Question?",
+                }
+            ],
+        },
+    )
+    monkeypatch.setattr(
+        "app.services.previous_session.render_previous_session", lambda _: "accepted"
+    )
+    async with AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{_PORT}", auth=None) as neo:
+        graph = SimpleNamespace(driver=neo)
+        try:
+            assert not await verified_previous_session(request, graph)
+            request.previous_session.pending_ingest = True
+            assert await verified_previous_session(request, graph) == "accepted"
+            request.previous_session.pending_ingest = False
+            await neo.execute_query(
+                """CREATE (:Episodic {group_id:$u,name:'session_before_part_1',source:'message',valid_at:datetime(),uuid:'a'}),
+            (:Episodic {group_id:$u,name:'session_before_part_2',source:'message',valid_at:datetime(),uuid:'b',entity_edges:[$edge]})""",
+                u=owner,
+                edge=owner,
+            )
+            assert await verified_previous_session(request, graph) == "accepted"
+            await neo.execute_query(
+                """CREATE (:Entity {group_id:$u})-[:RELATES_TO {group_id:$u, uuid:$u,episodes:['b'],expired_at:datetime()}]->(:Entity {group_id:$u})""",
+                u=owner,
+            )
+            assert not await verified_previous_session(request, graph)
+            await neo.execute_query("MATCH (n:Entity {group_id:$u}) DETACH DELETE n", u=owner)
+            assert await verified_previous_session(request, graph) == "accepted"
+            await neo.execute_query(
+                """CREATE (:Episodic {group_id:$u,name:'notion_correction',source:'text',created_at:datetime()-duration('PT1H')})""",
+                u=owner,
+            )
+            assert not await verified_previous_session(request, graph)
+        finally:
+            await neo.execute_query("MATCH (n {group_id:$u}) DETACH DELETE n", u=owner)

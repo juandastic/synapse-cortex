@@ -80,11 +80,18 @@ class OpenRouterGenerationService:
         )
         if system_text:
             messages.append({"role": "system", "content": system_text})
-        messages.extend(
-            message.model_dump(exclude_none=True)
-            for message in request.messages
-            if message.role != "system"
-        )
+        previous = request._previous_context
+        for message in request.messages:
+            if message.role == "system":
+                continue
+            item = message.model_dump(exclude_none=True)
+            if previous and message.role == "user":
+                if isinstance(item["content"], str):
+                    item["content"] = previous + item["content"]
+                else:
+                    item["content"].insert(0, {"type": "text", "text": previous})
+                previous = ""
+            messages.append(item)
         return {
             "model": request.model,
             "messages": messages,

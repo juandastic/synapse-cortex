@@ -4,6 +4,7 @@ from pydantic import (
     BaseModel,
     Discriminator,
     Field,
+    PrivateAttr,
     Tag,
     field_validator,
     model_serializer,
@@ -154,6 +155,18 @@ class ChatMessage(BaseModel):
     content: str | list[ContentPart]
 
 
+class PreviousExchange(BaseModel):
+    at_ms: int = Field(ge=0)
+    user: str = Field(min_length=1, max_length=30000)
+    assistant: str = Field(min_length=1, max_length=30000)
+
+
+class PreviousSession(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+    pending_ingest: bool = False
+    exchanges: list[PreviousExchange] = Field(min_length=1, max_length=2)
+
+
 class ChatCompletionRequest(BaseModel):
     """Request body for the /v1/chat/completions endpoint.
 
@@ -164,6 +177,8 @@ class ChatCompletionRequest(BaseModel):
     """
 
     messages: list[ChatMessage]
+    previous_session: PreviousSession | None = Field(default=None, exclude=True, repr=False)
+    _previous_context: str = PrivateAttr(default="")
     system_instruction: str | None = Field(
         default=None,
         description="Persona/behavior instructions.",

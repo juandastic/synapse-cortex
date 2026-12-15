@@ -847,6 +847,7 @@ class GenerationService:
 
         gemini_contents: list[types.Content] = []
         pending_system = effective_system
+        previous = request._previous_context
 
         for msg in request.messages:
             if msg.role == "system":
@@ -866,6 +867,10 @@ class GenerationService:
                     ),
                 )
                 parts.append(types.Part.from_text(text=_TURN_GUIDANCE))
+
+            if previous and msg.role == "user":
+                parts.insert(0, types.Part.from_text(text=previous))
+                previous = ""
 
             # Prepend the effective system prompt to the first user message
             if msg.role == "user" and pending_system and not gemini_contents:

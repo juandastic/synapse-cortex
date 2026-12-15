@@ -79,6 +79,7 @@ from app.services.notion_export_job_store import (
     get_notion_export_job,
     remove_notion_export_job,
 )
+from app.services.previous_session import verified_previous_session
 
 logger = logging.getLogger(__name__)
 CACHE_PREPARATION_TIMEOUT_SECONDS = 10
@@ -567,7 +568,10 @@ async def chat_completions(
 
     # --- GraphRAG Context Retrieval ---
     rag_outcome = await maybe_run_graph_rag(request, graphiti)
+    request._previous_context = await verified_previous_session(request, graphiti)
+    request.previous_session = None
     rag_attrs = rag_outcome_to_span_attrs(rag_outcome)
+    rag_attrs["chat.previous_session_chars"] = len(request._previous_context)
     request.rag_usage_fields = rag_outcome_to_usage_fields(rag_outcome)
 
     set_span_attributes(
