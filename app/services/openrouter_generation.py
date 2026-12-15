@@ -20,6 +20,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Explicit choices mirrored by the web/Convex chat catalog. No automatic model routing.
 MODEL_CONFIG = {
+    "openai/gpt-6.3-astra": {"reasoning": {"effort": "medium"}, "images": True},
     "openai/gpt-6.1-sol": {"reasoning": {"effort": "high"}, "images": True},
     "anthropic/claude-sonnet-5.5": {
         "reasoning": {"enabled": True, "effort": "high"},

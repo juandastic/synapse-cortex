@@ -1,6 +1,14 @@
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, Tag, field_validator, model_serializer
+from pydantic import (
+    BaseModel,
+    Discriminator,
+    Field,
+    Tag,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 # =============================================================================
 # Ingest Endpoint Models
@@ -170,7 +178,18 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         description="Gemini CachedContent resource name for the compilation.",
     )
-    model: str = Field(default="gemini-4-neon", description="Model to use for completion")
+    model: str = Field(default="openai/gpt-6.3-astra", description="Model to use for completion")
+
+    @model_validator(mode="before")
+    @classmethod
+    def resolve_chat_defaults(cls, data: Any) -> Any:
+        # Older Gemini clients may specify just the model or just the provider.
+        if isinstance(data, dict):
+            if data.get("provider") == "vertex" and "model" not in data:
+                return {**data, "model": "gemini-4-neon"}
+            if "provider" not in data and str(data.get("model", "")).startswith("gemini-"):
+                return {**data, "provider": "vertex"}
+        return data
 
     @field_validator("model")
     @classmethod
@@ -178,7 +197,7 @@ class ChatCompletionRequest(BaseModel):
         # Cover older clients and requests that were already queued during rollout.
         return "gemini-4-neon" if value == "gemini-4-hydrogen" else value
 
-    provider: Literal["vertex", "openrouter"] = "vertex"
+    provider: Literal["vertex", "openrouter"] = "openrouter"
     stream: bool = Field(default=True, description="Whether to stream the response")
     compilationMetadata: CompilationMetadataResponse | None = None
     user_id: str | None = Field(

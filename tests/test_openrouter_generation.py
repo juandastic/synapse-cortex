@@ -37,6 +37,22 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.service.close()
 
+    async def test_default_astra_medium_receives_memory_and_explicit_vertex_still_works(self):
+        req = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "Where?"}],
+            compilation="Remember Madrid",
+            system_instruction="Answer briefly.",
+        )
+        self.assertEqual(req.provider, "openrouter")
+        payload = self.service.build_payload(req)
+        self.assertEqual(payload["model"], "openai/gpt-6.3-astra")
+        self.assertEqual(payload["reasoning"], {"effort": "medium", "exclude": True})
+        self.assertIn("Remember Madrid", payload["messages"][0]["content"])
+        self.assertIn("Answer briefly.", payload["messages"][0]["content"])
+        self.assertEqual(
+            ChatCompletionRequest(messages=[], provider="vertex").model, "gemini-4-neon"
+        )
+
     async def test_preserves_persona_compilation_retrieved_memories_and_history(self):
         payload = self.service.build_payload(request())
         self.assertIn("likes hiking", payload["messages"][0]["content"])
@@ -56,11 +72,15 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
             "qwen/qwen3.8-max-0902",
             "qwen/qwen3.8-27b",
         }
-        self.assertEqual(set(MODEL_CONFIG), high_models | {"moonshotai/kimi-k2.6"})
+        self.assertEqual(
+            set(MODEL_CONFIG), high_models | {"moonshotai/kimi-k2.6", "openai/gpt-6.3-astra"}
+        )
         for model in MODEL_CONFIG:
             reasoning = self.service.build_payload(request(model=model))["reasoning"]
             self.assertTrue(reasoning["exclude"])
-            if model in high_models:
+            if model == "openai/gpt-6.3-astra":
+                self.assertEqual(reasoning["effort"], "medium")
+            elif model in high_models:
                 self.assertEqual(reasoning["effort"], "high")
             else:
                 self.assertTrue(reasoning["enabled"])
