@@ -169,8 +169,7 @@ async def test_threshold_and_rollback(upstream):
         httpx.Response(503),
         httpx.ReadTimeout("slow"),
         result(""),
-        result("partial", "length"),
-        result("x" * 2000),
+        result("filtered", "content_filter"),
         httpx.Response(200, json={"choices": []}),
     ],
 )
@@ -236,3 +235,24 @@ async def test_analytics_failure_does_not_disable_summary(upstream):
     upstream.stats.side_effect = RuntimeError("unavailable")
     await stream(upstream, history(9))
     assert "Suggested turquoise." in str(await stream(upstream, history(10)))
+
+
+@pytest.mark.parametrize("too_long", [result("partial", "length"), result("x" * 2000)])
+async def test_length_retry_is_bounded_and_uses_originals(upstream, too_long):
+    upstream.summary.side_effect = [too_long, result("Shorter account."), too_long, too_long]
+    await stream(upstream, history(9))
+    assert upstream.summary.call_count == 2
+    first, retry = [c.args[0]["messages"] for c in upstream.summary.call_args_list]
+    assert first[0] != retry[0] and first[1] == retry[1]
+    sent = await stream(upstream, history(10))
+    assert sent[3]["content"].endswith("Shorter account.")
+    assert "partial" not in str(sent)
+    assert upstream.summary.call_count == 4
+    assert len(upstream.service._history.ready) == 1
+    assert (
+        sum(
+            c.kwargs["properties"].get("history_shorter_retry", False)
+            for c in upstream.stats.call_args_list
+        )
+        == 2
+    )
