@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     gemini_primary_cooldown_seconds: int = 21600
     # Shared server credential for OpenRouter chat and graph processing.
     open_router_api_key: str = ""
+    astra_compact_history: bool = True
     # Direct OpenAI credential for voice dictation only. Never sent to clients.
     open_ai_api_key: SecretStr = Field(
         default=SecretStr(""),

@@ -13,6 +13,7 @@ from opentelemetry import trace
 from app.core.openrouter_usage import openrouter_usage_properties
 from app.core.posthog import capture_generation
 from app.schemas.models import ChatCompletionRequest
+from app.services.astra_history import ASTRA, AstraHistory
 from app.services.prompt_context import assemble_system_context
 
 logger = logging.getLogger(__name__)
@@ -20,7 +21,7 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 # Explicit choices mirrored by the web/Convex chat catalog. No automatic model routing.
 MODEL_CONFIG = {
-    "openai/gpt-6.3-astra": {"reasoning": {"effort": "medium"}, "images": True},
+    ASTRA: {"reasoning": {"effort": "medium"}, "images": True},
     "openai/gpt-6.1-sol": {"reasoning": {"effort": "high"}, "images": True},
     "anthropic/claude-sonnet-5.5": {
         "reasoning": {"enabled": True, "effort": "high"},
@@ -38,13 +39,21 @@ MODEL_CONFIG = {
 
 
 class OpenRouterGenerationService:
-    def __init__(self, api_key: str, client: httpx.AsyncClient | None = None):
+    def __init__(
+        self, api_key: str, client: httpx.AsyncClient | None = None, *, compact_history: bool = True
+    ):
         self._api_key = api_key
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(300, connect=15),
         )
 
+        self._history = (
+            AstraHistory(self._client, OPENROUTER_URL, api_key) if compact_history else None
+        )
+
     async def close(self):
+        if self._history:
+            await self._history.close()
         await self._client.aclose()
 
     def validate_request(self, request: ChatCompletionRequest):
@@ -114,6 +123,7 @@ class OpenRouterGenerationService:
         model_used = request.model
         usage = {}
         input_messages = []
+        history_stats = {}
         answer_parts = []
         finish_reason = None
         response_chars = 0
@@ -129,6 +139,13 @@ class OpenRouterGenerationService:
             try:
                 payload = self.build_payload(request)
                 input_messages = payload["messages"]
+                if self._history:
+                    try:
+                        history_stats = self._history.prepare(request, input_messages)
+                    except Exception:
+                        logger.warning("astra.history_prepare_failed")
+                        payload = self.build_payload(request)
+                        input_messages = payload["messages"]
                 async with self._client.stream(
                     "POST",
                     OPENROUTER_URL,
@@ -208,6 +225,7 @@ class OpenRouterGenerationService:
                     usage,
                     started_at,
                     finish_reason,
+                    history_stats,
                 )
                 yield self._chunk(
                     completion_id,
@@ -234,6 +252,7 @@ class OpenRouterGenerationService:
                     usage,
                     started_at,
                     "error",
+                    history_stats,
                     error=str(error),
                 )
                 yield f"data: {json.dumps({'error': {'message': str(error), 'code': 502}})}\n\n"
@@ -247,6 +266,7 @@ class OpenRouterGenerationService:
         usage,
         started_at,
         finish_reason,
+        history_stats,
         error=None,
     ):
         properties = {
@@ -256,6 +276,7 @@ class OpenRouterGenerationService:
             "finish_reason": finish_reason,
             "consultation_stage": request.generation_stage,
             **request.rag_usage_fields,
+            **history_stats,
         }
         try:
             capture_generation(
