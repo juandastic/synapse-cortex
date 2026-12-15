@@ -1,10 +1,12 @@
 """OpenRouter chat generation after the shared Cortex memory retrieval step."""
 
+import hashlib
 import json
 import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import HTTPException
@@ -14,7 +16,7 @@ from app.core.openrouter_usage import openrouter_usage_properties
 from app.core.posthog import capture_generation
 from app.schemas.models import ChatCompletionRequest
 from app.services.astra_history import ASTRA, AstraHistory
-from app.services.prompt_context import assemble_system_context
+from app.services.prompt_context import split_system_context
 
 logger = logging.getLogger(__name__)
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -40,9 +42,15 @@ MODEL_CONFIG = {
 
 class OpenRouterGenerationService:
     def __init__(
-        self, api_key: str, client: httpx.AsyncClient | None = None, *, compact_history: bool = True
+        self,
+        api_key: str,
+        client: httpx.AsyncClient | None = None,
+        *,
+        compact_history: bool = True,
+        explicit_cache: bool = True,
     ):
         self._api_key = api_key
+        self._explicit_cache = explicit_cache
         self._client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(300, connect=15),
         )
@@ -84,11 +92,33 @@ class OpenRouterGenerationService:
             if message.role == "system" and isinstance(message.content, str)
         )
         messages = []
-        system_text = assemble_system_context(
+        prefix, suffix = split_system_context(
             "\n\n".join(part for part in system_parts if part), request.compilation
         )
-        if system_text:
-            messages.append({"role": "system", "content": system_text})
+        cache_options = {}
+        # Skip tiny prompts without tokenizing the large compilation on the event loop.
+        if (
+            self._explicit_cache
+            and request.model == ASTRA
+            and request.user_id
+            and len(prefix) >= 1024
+        ):
+            # Scope routing to this owner and this exact version of persona + memory.
+            key = hashlib.sha256(
+                json.dumps([request.user_id, prefix], ensure_ascii=False).encode()
+            ).hexdigest()
+            cache_options = {
+                "prompt_cache_key": key,
+                "prompt_cache_options": {"mode": "explicit", "ttl": "30m"},
+            }
+            blocks = [
+                {"type": "text", "text": prefix, "prompt_cache_breakpoint": {"mode": "explicit"}}
+            ]
+            if suffix:
+                blocks.append({"type": "text", "text": suffix})
+            messages.append({"role": "system", "content": blocks})
+        elif prefix or suffix:
+            messages.append({"role": "system", "content": prefix + suffix})
         previous = request._previous_context
         for message in request.messages:
             if message.role == "system":
@@ -103,6 +133,7 @@ class OpenRouterGenerationService:
             messages.append(item)
         return {
             "model": request.model,
+            **cache_options,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
@@ -113,6 +144,25 @@ class OpenRouterGenerationService:
             },
             "max_tokens": 16384,
         }
+
+    @asynccontextmanager
+    async def _open_stream(self, payload):
+        headers = {"Authorization": f"Bearer {self._api_key}"}
+        async with self._client.stream(
+            "POST", OPENROUTER_URL, headers=headers, json=payload
+        ) as response:
+            # Retry only a rejected request, never an interrupted or already accepted stream.
+            if "prompt_cache_options" not in payload or response.status_code not in (400, 404, 422):
+                yield response
+                return
+            logger.warning("astra.explicit_cache_rejected status=%s", response.status_code)
+        del payload["prompt_cache_options"], payload["prompt_cache_key"]
+        system = payload["messages"][0]
+        system["content"] = "".join(block["text"] for block in system["content"])
+        async with self._client.stream(
+            "POST", OPENROUTER_URL, headers=headers, json=payload
+        ) as response:
+            yield response
 
     async def stream_chat_completion(
         self, request: ChatCompletionRequest
@@ -146,12 +196,12 @@ class OpenRouterGenerationService:
                         logger.warning("astra.history_prepare_failed")
                         payload = self.build_payload(request)
                         input_messages = payload["messages"]
-                async with self._client.stream(
-                    "POST",
-                    OPENROUTER_URL,
-                    headers={"Authorization": f"Bearer {self._api_key}"},
-                    json=payload,
-                ) as response:
+                requested_cache = "prompt_cache_options" in payload
+                async with self._open_stream(payload) as response:
+                    if requested_cache:
+                        history_stats["astra_cache_mode"] = (
+                            "explicit" if "prompt_cache_options" in payload else "fallback"
+                        )
                     if response.is_error:
                         # Do not log request headers or prompts, including the API key.
                         body = await response.aread()
@@ -210,7 +260,10 @@ class OpenRouterGenerationService:
                         "cached_tokens"
                     ),
                     "cost": openrouter_usage_properties(usage).get("$ai_total_cost_usd"),
-                    "cache_enabled": False,
+                    "cache_enabled": "prompt_cache_options" in payload,
+                    "cache_write_tokens": (usage.get("prompt_tokens_details") or {}).get(
+                        "cache_write_tokens"
+                    ),
                     "grounding_enabled": False,
                     "grounding_used": False,
                     **request.rag_usage_fields,

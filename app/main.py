@@ -198,7 +198,9 @@ async def lifespan(app: FastAPI):
     app.state.ingestion_service = ingestion_service
     app.state.generation_service = generation_service
     app.state.openrouter_generation_service = OpenRouterGenerationService(
-        settings.open_router_api_key, compact_history=settings.astra_compact_history
+        settings.open_router_api_key,
+        compact_history=settings.astra_compact_history,
+        explicit_cache=settings.astra_explicit_cache,
     )
     app.state.medical_consultant = MedicalConsultantClient(
         settings.open_router_api_key,

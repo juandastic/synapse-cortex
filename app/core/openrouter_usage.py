@@ -21,6 +21,9 @@ def openrouter_usage_properties(usage: dict) -> dict:
             "$ai_reasoning_tokens": (usage.get("completion_tokens_details") or {}).get(
                 "reasoning_tokens"
             ),
+            "$ai_cache_creation_input_tokens": (usage.get("prompt_tokens_details") or {}).get(
+                "cache_write_tokens"
+            ),
             "$ai_cache_read_input_tokens": (usage.get("prompt_tokens_details") or {}).get(
                 "cached_tokens"
             ),
