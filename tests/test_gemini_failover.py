@@ -62,7 +62,7 @@ def _stream_client(behavior):
 
 def _chat_request(
     *,
-    model: str = "gemini-4-neon",
+    model: str = "gemini-2.5-pro",
     compilation: str | None = "Memory context.",
     cache_name: str | None = None,
 ) -> ChatCompletionRequest:
@@ -112,17 +112,41 @@ def test_error_classification_rules():
     assert is_vertex_cache_name("cachedContents/abc") is False
 
 
-async def test_carbon_uses_vertex_without_disabling_ai_studio_for_neon():
+async def test_chat_models_use_vertex_even_when_ai_studio_is_available():
     primary, primary_calls = _stream_client(lambda _: [_chunk("studio")])
     vertex, vertex_calls = _stream_client(lambda _: [_chunk("vertex")])
     service = GenerationService(vertex, primary_client=primary)
 
-    carbon = _chat_request(model="gemini-4-carbon")
-    assert await _collect_sse_text(service, carbon) == ("vertex", [])
+    for model in (
+        "gemini-4-carbon",
+        "gemini-4-neon",
+        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+    ):
+        req = _chat_request(model=model, cache_name="cachedContents/old-studio-cache")
+        assert await _collect_sse_text(service, req) == ("vertex", [])
+        assert vertex_calls[-1]["model"] == model
+        assert vertex_calls[-1]["config"].cached_content is None
+        assert "Memory context." in vertex_calls[-1]["contents"][0].parts[0].text
     assert not primary_calls
-    assert vertex_calls[0]["model"] == "gemini-4-carbon"
-    assert await _collect_sse_text(service, _chat_request()) == ("studio", [])
-    assert primary_calls[0]["model"] == "gemini-4-neon"
+
+
+async def test_preview_cache_is_created_and_used_on_vertex():
+    primary, primary_calls = _stream_client(lambda _: [_chunk("studio")])
+    vertex, vertex_calls = _stream_client(lambda _: [_chunk("vertex")])
+    name = "projects/123/locations/global/cachedContents/preview"
+    vertex.aio.caches = SimpleNamespace(create=AsyncMock(return_value=SimpleNamespace(name=name)))
+    primary.aio.caches = SimpleNamespace(create=AsyncMock())
+    model = "gemini-3.1-pro-preview"
+    manager = CacheManager(vertex, model, primary_client=primary)
+    assert await manager.create_compilation_cache("u", "x" * MIN_CHARS_FOR_CACHE) == (name, "")
+    primary.aio.caches.create.assert_not_awaited()
+    vertex.aio.caches.create.assert_awaited_once()
+    service = GenerationService(vertex, primary_client=primary)
+    req = _chat_request(model=model, cache_name=name)
+    assert await _collect_sse_text(service, req) == ("vertex", [])
+    assert vertex_calls[0]["config"].cached_content == name
+    assert not primary_calls
 
 
 async def test_402_depleted_credits_fails_over_and_triggers_cooldown_then_recovers():
@@ -229,7 +253,7 @@ async def test_cached_ai_studio_402_inlines_compilation_on_vertex_fallback():
     )
 
     req = _chat_request(
-        model="gemini-3.1-pro-preview",
+        model="gemini-2.5-pro",
         compilation="Important personal memory.",
         cache_name="cachedContents/ai-studio-cache",
     )
@@ -286,7 +310,7 @@ async def test_cache_manager_fails_over_and_routes_lifecycle_by_cache_name():
 
     manager = CacheManager(
         vertex_client,
-        "gemini-3.1-pro-preview",
+        "gemini-2.5-pro",
         grounding_enabled=True,
         primary_client=primary_client,
         failover=failover,

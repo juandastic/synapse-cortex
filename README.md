@@ -921,17 +921,17 @@ Pipeline steps reported via `currentStep`: `"scanning"` → `"applying"` → `"d
 
 ## Gemini Context Caching
 
-Gemini 4 Argon (`gemini-4-argon`) chat uses `google-genai>=2.30.1`.
-Existing Gemini 3.1 assignments continue to send `gemini-3.1-pro-preview`.
-Argon does not support explicit `cached_content`: Cortex skips its cache creation
-and sends compiled memory inline. `CHAT_MODEL` selects the explicit-cache model
-and defaults to `gemini-3.1-pro-preview`, preserving existing user assignments.
-Hydration and background compilation do not create provider caches. A chat
-targeting the configured legacy Gemini model prepares its cache on demand,
-with a ten-second preparation timeout and inline fallback on failure. Argon
-and OpenRouter never trigger this preparation. This setting does not change
-users' chat assignments. The explicit-cache lifecycle below applies
-to older models. Requests omitting a model still use Flash.
+Gemini 4 Carbon, Gemini 4 Neon, Gemini 3.1 Pro Preview and the Flash chat
+fallback use Vertex AI directly in production. An optional AI Studio key
+continues to serve other workloads. Carbon and Neon use implicit caching
+and receive compiled memory inline. Cortex discards explicit cache IDs
+when switching to either of these models.
+
+`CHAT_MODEL` selects the model for explicit caches and defaults to
+`gemini-3.1-pro-preview`. Cortex prepares the Vertex cache on demand during
+chat, with a ten-second preparation timeout and inline fallback on failure.
+Hydration, background compilation and OpenRouter do not trigger this
+preparation. This setting does not change users' chat assignments.
 
 Both Gemini and OpenRouter place stable persona instructions and core memory
 before the current clock and retrieved context, preserving a reusable prompt prefix.

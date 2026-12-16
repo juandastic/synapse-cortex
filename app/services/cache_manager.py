@@ -16,6 +16,7 @@ from google import genai
 from google.genai import types
 
 from app.core.gemini_failover import (
+    VERTEX_CHAT_MODELS,
     GeminiBackendFailover,
     is_primary_fallback_error,
     is_vertex_cache_name,
@@ -57,8 +58,10 @@ class CacheManager:
         self._create_locks = WeakValueDictionary()
 
     def _use_primary_backend(self) -> bool:
-        return self._primary_client is not None and (
-            self._failover is None or self._failover.primary_available()
+        return (
+            self._model not in VERTEX_CHAT_MODELS
+            and self._primary_client is not None
+            and (self._failover is None or self._failover.primary_available())
         )
 
     def _client_for_cache_name(self, cache_name: str) -> genai.Client:

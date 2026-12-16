@@ -17,6 +17,12 @@ import httpx
 
 logger = logging.getLogger(__name__)
 
+# The chat selector and its Flash fallback use Vertex directly, even when
+# an optional AI Studio client is configured for other workloads.
+VERTEX_CHAT_MODELS = frozenset(
+    {"gemini-4-carbon", "gemini-4-neon", "gemini-3.1-pro-preview", "gemini-3-flash-preview"}
+)
+
 _QUOTA_OR_BILLING_KEYWORDS = (
     "prepayment",
     "payment required",
