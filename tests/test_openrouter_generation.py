@@ -418,6 +418,7 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
             "gemini-4-argon",
             "gemini-4-hydrogen",
             "gemini-4-neon",
+            "gemini-4-carbon",
         ):
             with self.subTest(model=model):
                 req = ChatCompletionRequest(
@@ -462,7 +463,12 @@ class DispatchTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(config.thinking_config.thinking_level, "HIGH")
                 else:
                     self.assertIsNone(config.thinking_config)
-                if model in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"):
+                if model in (
+                    "gemini-4-argon",
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                ):
                     self.assertIsNone(req.cache_name)
                     self.assertIsNone(config.cached_content)
                     self.assertIsNotNone(config.tools[0].google_search)

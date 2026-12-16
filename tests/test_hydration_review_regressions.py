@@ -75,7 +75,9 @@ async def test_chat_timeout_keeps_client_memory_without_building_v2_or_creating_
     service.build_user_knowledge.assert_not_awaited()
 
 
-@pytest.mark.parametrize("model", ["gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"])
+@pytest.mark.parametrize(
+    "model", ["gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"]
+)
 async def test_implicit_cache_models_ignore_explicit_cache_during_refresh(model):
     new = publication()
     new.provider_cache_name = "cachedContents/prepared"

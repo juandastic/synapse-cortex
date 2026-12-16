@@ -112,6 +112,19 @@ def test_error_classification_rules():
     assert is_vertex_cache_name("cachedContents/abc") is False
 
 
+async def test_carbon_uses_vertex_without_disabling_ai_studio_for_neon():
+    primary, primary_calls = _stream_client(lambda _: [_chunk("studio")])
+    vertex, vertex_calls = _stream_client(lambda _: [_chunk("vertex")])
+    service = GenerationService(vertex, primary_client=primary)
+
+    carbon = _chat_request(model="gemini-4-carbon")
+    assert await _collect_sse_text(service, carbon) == ("vertex", [])
+    assert not primary_calls
+    assert vertex_calls[0]["model"] == "gemini-4-carbon"
+    assert await _collect_sse_text(service, _chat_request()) == ("studio", [])
+    assert primary_calls[0]["model"] == "gemini-4-neon"
+
+
 async def test_402_depleted_credits_fails_over_and_triggers_cooldown_then_recovers():
     now = [1000.0]
     failover = GeminiBackendFailover(cooldown_seconds=3600, clock=lambda: now[0])

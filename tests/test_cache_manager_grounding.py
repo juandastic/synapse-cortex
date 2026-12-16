@@ -49,6 +49,7 @@ class CacheManagerGroundingTests(unittest.IsolatedAsyncioTestCase):
             "gemini-4-argon",
             "gemini-4-hydrogen",
             "gemini-4-neon",
+            "gemini-4-carbon",
         ):
             with self.subTest(model=model):
                 client = _FakeClient()
@@ -56,7 +57,12 @@ class CacheManagerGroundingTests(unittest.IsolatedAsyncioTestCase):
                 cache_name, reason = await manager.create_compilation_cache(
                     "user", "x" * MIN_CHARS_FOR_CACHE
                 )
-                if model in ("gemini-4-argon", "gemini-4-hydrogen", "gemini-4-neon"):
+                if model in (
+                    "gemini-4-argon",
+                    "gemini-4-hydrogen",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                ):
                     self.assertIsNone(cache_name)
                     self.assertEqual(reason, "implicit_cache_only")
                     self.assertIsNone(client.aio.caches.kwargs)

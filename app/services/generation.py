@@ -196,7 +196,9 @@ class GenerationService:
                 # Select primary AI Studio vs fallback Vertex backend.
                 # Avoid sending a cache created on one backend to the other.
                 active_cache_name = request.cache_name
-                attempt_primary = self._use_primary_backend()
+                # Carbon uses the project's Vertex access directly. AI Studio can stall
+                # before the first chunk, preventing timely failover.
+                attempt_primary = request.model != "gemini-4-carbon" and self._use_primary_backend()
                 if (
                     attempt_primary
                     and active_cache_name
