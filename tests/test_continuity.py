@@ -81,6 +81,8 @@ async def test_semantic_recall_is_scoped_and_degrades_to_existing_search():
         graph, "me", "Cómo ha cambiado mi relación con el arte", "", stats
     )
     assert result.count("Reaprendí") == 1 and "private" not in result
+    assert "working hypotheses" in result
+    assert "Avoid guessing a mechanism" not in result
     assert graph.driver.execute_query.await_args.kwargs["user"] == "me"
     graph.embedder.create.side_effect = RuntimeError("unavailable")
     assert not await recall_continuity(graph, "me", "Cómo avanza mi proyecto", "", stats)

@@ -110,8 +110,8 @@ _TURN_GUIDANCE = (
     "develop one fresh connection grounded in their account. Then ask one specific, open question "
     "about a genuinely open thread, such as a phrase or image they chose. Let them supply its meaning. "
     "Skip the question for practical tasks, when the person wants closure, or when nothing is open. "
-    "Keep bodily descriptions in the person's terms. Do not explain a change by medication, "
-    "withdrawal or another physical cause without independent evidence. Never infer that a process "
+    "Keep bodily descriptions in the person's terms. When exploring a change, distinguish "
+    "possible contributors from established causes. Never infer that a process "
     "has ended, that a symptom is normal or safe, or that a trajectory is established from a report."
 )
 

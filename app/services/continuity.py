@@ -305,6 +305,6 @@ async def recall_continuity(graph, user, current, previous, stats):
         + "\n".join(lines)
         + "\nWhen it helps, connect a relevant earlier detail "
         "to what is happening today. Follow the user's own account of the timeline. "
-        "Personal theories and earlier explanations are not medical evidence. Avoid guessing a "
-        "mechanism or inventing a trajectory. Stay close to the person's words."
+        "Keep earlier observations distinct from working hypotheses. Recalling an explanation "
+        "does not confirm it."
     )
