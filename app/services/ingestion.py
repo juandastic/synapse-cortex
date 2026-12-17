@@ -247,7 +247,9 @@ class IngestionService:
                                     episode_body=chunk_content,
                                     source=EpisodeType.message,
                                     source_description=(
-                                        "Chat conversation from Synapse AI Chat application"
+                                        "User memory saved via Synapse MCP"
+                                        if request.sessionId.startswith("mcp_")
+                                        else "Chat conversation from Synapse AI Chat application"
                                     ),
                                     group_id=request.userId,
                                     custom_extraction_instructions=EPISODE_EXTRACTION_INSTRUCTIONS,

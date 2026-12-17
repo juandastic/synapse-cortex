@@ -217,3 +217,36 @@ async def test_chat_completions_generates_trace_id_when_omitted_or_blank(api_cli
     assert len(seen_requests) == 1
     assert seen_requests[0].posthog_trace_id
     assert seen_requests[0].posthog_trace_id.strip() != ""
+
+
+async def test_memory_search_requires_secret_and_scopes_graph_to_owner(api_client):
+    from graphiti_core.driver.driver import GraphProvider
+
+    client, state = api_client
+    state.graphiti = SimpleNamespace(
+        driver=SimpleNamespace(
+            provider=GraphProvider.NEO4J,
+            fulltext_syntax="",
+            execute_query=AsyncMock(return_value=([], None, None)),
+        ),
+        search_=AsyncMock(
+            return_value=SimpleNamespace(
+                edges=[
+                    SimpleNamespace(uuid="edge", name="HOBBY", fact="likes hiking", valid_at=None)
+                ],
+                nodes=[],
+            )
+        ),
+    )
+    body = {"userId": "owner", "query": "What is my hobby?"}
+    path = "/v1/memory/search"
+    assert (await client.post(path, json=body, headers={"X-API-SECRET": "bad"})).status_code == 401
+    headers = {"X-API-SECRET": "test-secret"}
+    assert (
+        await client.post(path, json={**body, "query": " "}, headers=headers)
+    ).status_code == 422
+    state.graphiti.search_.assert_not_awaited()
+    result = await client.post(path, json=body, headers=headers)
+    assert result.status_code == 200
+    assert "likes hiking" in result.json()["context"]
+    assert state.graphiti.search_.await_args.kwargs["group_ids"] == ["owner"]

@@ -38,6 +38,7 @@ from app.core.observability import (
 from app.core.posthog import capture_trace, new_trace_id
 from app.schemas.models import (
     ChatCompletionRequest,
+    ChatMessage,
     CompilationMetadataResponse,
     GraphCorrectionRequest,
     GraphCorrectionResponse,
@@ -49,6 +50,7 @@ from app.schemas.models import (
     IngestAcceptedResponse,
     IngestRequest,
     IngestStatusResponse,
+    MemorySearchRequest,
     NotionCorrectionAcceptedResponse,
     NotionCorrectionProgress,
     NotionCorrectionRequest,
@@ -65,6 +67,7 @@ from app.services.graph_rag import (
     maybe_run_graph_rag,
     rag_outcome_to_span_attrs,
     rag_outcome_to_usage_fields,
+    retrieve_graph_rag_context,
 )
 from app.services.hydration_result import CompilationMetadata, GraphStats, HydrationResult
 from app.services.job_store import get_job, remove_job
@@ -373,6 +376,25 @@ async def ingest_status(
         error=job.error,
         code=job.code,
     )
+
+
+@router.post("/v1/memory/search", tags=["Memory"])
+async def search_memory(
+    request: MemorySearchRequest, _api_key: ApiKeyDep, graphiti: GraphitiDep
+) -> dict[str, str]:
+    """Retrieve the same graph and episodic evidence as chat, without generation."""
+    try:
+        async with asyncio.timeout(25):
+            result = await retrieve_graph_rag_context(
+                graphiti,
+                [ChatMessage(role="user", content=request.query)],
+                user_id=request.userId,
+                included_edge_ids=set(),
+                included_node_ids=set(),
+            )
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="Memory search timed out") from exc
+    return {"context": result.context_block}
 
 
 @router.post("/hydrate", response_model=HydrateResponse, tags=["Debug"])

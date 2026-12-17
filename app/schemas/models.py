@@ -16,6 +16,11 @@ from pydantic import (
 # =============================================================================
 
 
+class MemorySearchRequest(BaseModel):
+    userId: str = Field(min_length=1, max_length=200, pattern=r"^[a-zA-Z0-9_-]+$")
+    query: str = Field(min_length=1, max_length=1600, pattern=r"\S")
+
+
 class IngestMessage(BaseModel):
     """A single message from a chat session."""
 
