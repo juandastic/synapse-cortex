@@ -1,4 +1,4 @@
-"""OpenRouter chat generation after the shared Cortex memory retrieval step."""
+"""Chat Completions generation after the shared Cortex memory retrieval step."""
 
 import hashlib
 import json
@@ -12,6 +12,7 @@ import httpx
 from fastapi import HTTPException
 from opentelemetry import trace
 
+from app.core.cliproxy import CLIProxy, fallback_on_outage
 from app.core.openrouter_usage import openrouter_usage_properties
 from app.core.posthog import capture_generation
 from app.schemas.models import ChatCompletionRequest
@@ -49,7 +50,9 @@ class OpenRouterGenerationService:
         *,
         compact_history: bool = True,
         explicit_cache: bool = True,
+        proxy: CLIProxy | None = None,
     ):
+        self._proxy = proxy
         self._api_key = api_key
         self._explicit_cache = explicit_cache
         self._client = client or httpx.AsyncClient(
@@ -57,7 +60,9 @@ class OpenRouterGenerationService:
         )
 
         self._history = (
-            AstraHistory(self._client, OPENROUTER_URL, api_key) if compact_history else None
+            AstraHistory(self._client, OPENROUTER_URL, api_key, proxy=proxy)
+            if compact_history
+            else None
         )
 
     async def close(self):
@@ -65,11 +70,14 @@ class OpenRouterGenerationService:
             await self._history.close()
         await self._client.aclose()
 
+    def use_proxy(self, request: ChatCompletionRequest) -> bool:
+        return bool(self._proxy and self._proxy.matches(request.user_id, request.model))
+
     def validate_request(self, request: ChatCompletionRequest):
         config = MODEL_CONFIG.get(request.model)
         if config is None:
             raise HTTPException(400, "Unsupported OpenRouter chat model")
-        if not self._api_key:
+        if not self._api_key and not self.use_proxy(request):
             raise HTTPException(503, "OpenRouter chat generation is not configured")
         if request.has_pdf and not config.get("pdf"):
             raise HTTPException(400, "This model does not support native PDF input")
@@ -102,6 +110,7 @@ class OpenRouterGenerationService:
         # Skip tiny prompts without tokenizing the large compilation on the event loop.
         if (
             self._explicit_cache
+            and not self.use_proxy(request)
             and request.model == ASTRA
             and request.user_id
             and len(prefix) >= 1024
@@ -154,15 +163,56 @@ class OpenRouterGenerationService:
             "max_tokens": 16384,
         }
 
+    @staticmethod
+    def _proxy_payload(payload):
+        # Preserve the original messages for a possible OpenRouter fallback.
+        messages = []
+        for item in payload["messages"]:
+            content = item["content"]
+            if isinstance(content, list):
+                content = [
+                    {"type": "file", "file": {"file_url": part["file"]["file_data"]}}
+                    if part["type"] == "file"
+                    else part
+                    for part in content
+                ]
+            messages.append({"role": item["role"], "content": content})
+        return {
+            "model": payload["model"].removeprefix("openai/"),
+            "messages": messages,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            "reasoning_effort": payload["reasoning"]["effort"],
+        }
+
     @asynccontextmanager
-    async def _open_stream(self, payload):
+    async def _open_stream(self, payload, *, use_proxy=False):
+        if use_proxy:
+            req = self._proxy.http.build_request(
+                "POST", "chat/completions", json=self._proxy_payload(payload)
+            )
+            response = None
+            with fallback_on_outage():
+                candidate = await self._proxy.http.send(req, stream=True)
+                if candidate.is_server_error:
+                    await candidate.aclose()
+                    candidate.raise_for_status()
+                response = candidate
+            if response is not None:
+                try:
+                    yield response, "cliproxy"
+                finally:
+                    await response.aclose()
+                return
+            if not self._api_key:
+                raise RuntimeError("No fallback configured")
         headers = {"Authorization": f"Bearer {self._api_key}"}
         async with self._client.stream(
             "POST", OPENROUTER_URL, headers=headers, json=payload
         ) as response:
             # Retry only a rejected request, never an interrupted or already accepted stream.
             if "prompt_cache_options" not in payload or response.status_code not in (400, 404, 422):
-                yield response
+                yield response, "openrouter"
                 return
             logger.warning("astra.explicit_cache_rejected status=%s", response.status_code)
         del payload["prompt_cache_options"], payload["prompt_cache_key"]
@@ -171,7 +221,7 @@ class OpenRouterGenerationService:
         async with self._client.stream(
             "POST", OPENROUTER_URL, headers=headers, json=payload
         ) as response:
-            yield response
+            yield response, "openrouter"
 
     async def stream_chat_completion(
         self, request: ChatCompletionRequest
@@ -179,6 +229,8 @@ class OpenRouterGenerationService:
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         started_at = time.monotonic()
+        use_proxy = self.use_proxy(request)
+        provider = "cliproxy" if use_proxy else "openrouter"
         model_used = request.model
         usage = {}
         input_messages = []
@@ -189,9 +241,9 @@ class OpenRouterGenerationService:
         received_done = False
         upstream_status = None
         with trace.get_tracer(__name__).start_as_current_span(
-            "chat.openrouter.stream",
+            f"chat.{provider}.stream",
             attributes={
-                "chat.provider": "openrouter",
+                "chat.provider": provider,
                 "chat.model": request.model,
                 "chat.session_id": request.session_id or "",
             },
@@ -207,12 +259,16 @@ class OpenRouterGenerationService:
                         payload = self.build_payload(request)
                         input_messages = payload["messages"]
                 requested_cache = "prompt_cache_options" in payload
-                async with self._open_stream(payload) as response:
+                async with self._open_stream(payload, use_proxy=use_proxy) as (response, provider):
+                    use_proxy = provider == "cliproxy"
+                    span.set_attribute("chat.provider", provider)
                     upstream_status = response.status_code
                     if requested_cache:
                         history_stats["astra_cache_mode"] = (
                             "explicit" if "prompt_cache_options" in payload else "fallback"
                         )
+                    if use_proxy:
+                        response.raise_for_status()
                     if response.is_error:
                         # Do not log request headers or prompts, including the API key.
                         body = await response.aread()
@@ -237,7 +293,8 @@ class OpenRouterGenerationService:
                             raise RuntimeError(
                                 f"OpenRouter: {str(chunk['error'].get('message', 'Generation failed'))[:300]}"
                             )
-                        model_used = chunk.get("model") or model_used
+                        if not use_proxy:
+                            model_used = chunk.get("model") or model_used
                         if chunk.get("usage"):
                             usage = chunk["usage"]
                         choices = chunk.get("choices") or []
@@ -279,9 +336,12 @@ class OpenRouterGenerationService:
                     "grounding_used": False,
                     **request.rag_usage_fields,
                 }
+                if provider == "cliproxy":
+                    logger.info("cliproxy.chat_completed model=%s", model_used)
                 span.set_attribute("chat.response_chars", response_chars)
                 span.set_attribute("chat.model_used", model_used)
                 self._capture_generation(
+                    provider,
                     request,
                     model_used,
                     input_messages,
@@ -302,16 +362,24 @@ class OpenRouterGenerationService:
                 yield "data: [DONE]\n\n"
             except Exception as exc:  # noqa: BLE001 - Send failures through the already-open SSE response.
                 error = RuntimeError("PDF generation failed") if request.has_pdf else exc
+                if use_proxy:
+                    error = RuntimeError(
+                        "ChatGPT usage limit reached"
+                        if upstream_status == 429
+                        else "Synapse could not complete this request with ChatGPT"
+                    )
                 span.record_exception(error)
                 span.set_status(trace.Status(trace.StatusCode.ERROR))
                 logger.warning(
-                    "OpenRouter generation failed for model=%s status=%s type=%s: %s",
+                    "%s generation failed for model=%s status=%s type=%s: %s",
+                    provider,
                     request.model,
                     upstream_status,
                     type(exc).__name__,
                     error,
                 )
                 self._capture_generation(
+                    provider,
                     request,
                     model_used,
                     input_messages,
@@ -322,10 +390,12 @@ class OpenRouterGenerationService:
                     history_stats,
                     error=str(error),
                 )
-                yield f"data: {json.dumps({'error': {'message': str(error), 'code': 502}})}\n\n"
+                code = 429 if use_proxy and upstream_status == 429 else 502
+                yield f"data: {json.dumps({'error': {'message': str(error), 'code': code}})}\n\n"
 
     @staticmethod
     def _capture_generation(
+        provider,
         request,
         model,
         input_messages,
@@ -351,7 +421,7 @@ class OpenRouterGenerationService:
                 request.posthog_trace_id,
                 session_id=request.session_id,
                 model=model,
-                provider="openrouter",
+                provider=provider,
                 input_messages=None if request.has_pdf else input_messages,
                 output="".join(answer_parts),
                 input_tokens=usage.get("prompt_tokens"),

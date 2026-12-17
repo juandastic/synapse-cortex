@@ -17,6 +17,7 @@ from graphiti_core.prompts.models import Message
 from pydantic import BaseModel
 from tenacity import retry, retry_if_exception, stop_after_attempt, wait_random_exponential
 
+from app.core.cliproxy import CLIProxy, fallback_on_outage
 from app.core.openrouter_usage import openrouter_usage_properties
 from app.core.posthog import capture_generation, get_llm_context, new_trace_id
 
@@ -38,8 +39,10 @@ class OpenRouterGraphitiClient(LLMClient):
         reasoning_effort: str = "low",
         small_reasoning_effort: str = "none",
         client: openai.AsyncOpenAI | None = None,
+        proxy: CLIProxy | None = None,
     ):
         super().__init__(config)
+        self.proxy = proxy
         self.reasoning_effort = reasoning_effort
         self.small_reasoning_effort = small_reasoning_effort
         self.client = client or openai.AsyncOpenAI(
@@ -48,6 +51,14 @@ class OpenRouterGraphitiClient(LLMClient):
             timeout=120,
             # Graphiti retries transient errors; avoid multiplying retry layers.
             max_retries=0,
+        )
+
+    def _use_proxy(self, model: str) -> bool:
+        context = get_llm_context()
+        return bool(
+            self.proxy
+            and context
+            and self.proxy.matches(context.distinct_id, model, background=True)
         )
 
     async def close(self) -> None:
@@ -96,10 +107,13 @@ class OpenRouterGraphitiClient(LLMClient):
         self._apply_attribute_extraction_preamble(messages, attribute_extraction)
         small = model_size == ModelSize.small
         model = self.small_model if small else self.model
+        use_proxy = self._use_proxy(model)
+        if use_proxy and group_id and group_id != self.proxy.owner:
+            raise ValueError("Graph owner differs from the current task owner")
         with self.tracer.start_span("llm.generate") as span:
             span.add_attributes(
                 {
-                    "llm.provider": "openrouter",
+                    "llm.provider": "cliproxy" if use_proxy else "openrouter",
                     "llm.model": model,
                     "model.size": model_size.value,
                 }
@@ -133,31 +147,43 @@ class OpenRouterGraphitiClient(LLMClient):
         started_at = time.monotonic()
         response = None
         error_message = None
-        try:
-            kwargs = {
-                "model": model,
-                "messages": input_messages,
-                "max_completion_tokens": max_tokens,
-                "extra_body": {
-                    "provider": {"require_parameters": True},
-                    "reasoning": {"effort": effort, "exclude": True},
-                },
-            }
+
+        async def complete(client, **kwargs):
             if response_model is not None:
-                response = await self.client.chat.completions.parse(
-                    **kwargs, response_format=response_model
-                )
-            else:
-                response = await self.client.chat.completions.create(
-                    **kwargs, response_format={"type": "json_object"}
+                return await client.chat.completions.parse(**kwargs, response_format=response_model)
+            return await client.chat.completions.create(
+                **kwargs, response_format={"type": "json_object"}
+            )
+
+        provider = "cliproxy" if self._use_proxy(model) else "openrouter"
+        try:
+            if provider == "cliproxy":
+                with fallback_on_outage():
+                    response = await complete(
+                        self.proxy.sdk,
+                        model=model.removeprefix("openai/"),
+                        messages=input_messages,
+                        reasoning_effort=effort,
+                    )
+            if response is None:
+                provider = "openrouter"
+                response = await complete(
+                    self.client,
+                    model=model,
+                    messages=input_messages,
+                    max_completion_tokens=max_tokens,
+                    extra_body={
+                        "provider": {"require_parameters": True},
+                        "reasoning": {"effort": effort, "exclude": True},
+                    },
                 )
             if not response.choices:
-                raise EmptyResponseError("OpenRouter returned no choices")
+                raise EmptyResponseError(f"{provider} returned no choices")
             message = response.choices[0].message
             if message.refusal:
-                raise ValueError(f"OpenRouter refused graph extraction: {message.refusal}")
+                raise ValueError(f"{provider} refused graph extraction: {message.refusal}")
             if not message.content:
-                raise EmptyResponseError("OpenRouter returned no graph extraction content")
+                raise EmptyResponseError(f"{provider} returned no graph extraction content")
             if response_model is not None:
                 return message.parsed.model_dump()
             return json.loads(message.content)
@@ -185,10 +211,20 @@ class OpenRouterGraphitiClient(LLMClient):
                 started_at,
                 error_message,
                 prompt_name,
+                provider,
             )
 
     def _capture_attempt(
-        self, response, model, model_size, effort, messages, started_at, error, prompt_name
+        self,
+        response,
+        model,
+        model_size,
+        effort,
+        messages,
+        started_at,
+        error,
+        prompt_name,
+        provider,
     ):
         context = get_llm_context()
         usage = response.usage.model_dump() if response and response.usage else {}
@@ -215,7 +251,7 @@ class OpenRouterGraphitiClient(LLMClient):
                 context.distinct_id if context else "anonymous",
                 context.trace_id if context else new_trace_id(),
                 session_id=context.session_id if context else None,
-                provider="openrouter",
+                provider=provider,
                 model=response.model if response else model,
                 input_messages=messages,
                 output=choices[0].message.content if choices else None,

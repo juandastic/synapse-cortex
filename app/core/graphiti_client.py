@@ -6,11 +6,18 @@ from graphiti_core.embedder.gemini import GeminiEmbedder, GeminiEmbedderConfig
 from graphiti_core.llm_client.config import LLMConfig
 from graphiti_core.llm_client.gemini_client import GeminiClient
 
+from app.core.cliproxy import CLIProxy
 from app.core.config import Settings
 from app.core.graphiti_llm import OpenRouterGraphitiClient
 
 
-def create_graphiti(settings: Settings, raw_genai_client, tracked_genai_client=None) -> Graphiti:
+def create_graphiti(
+    settings: Settings,
+    raw_genai_client,
+    tracked_genai_client=None,
+    *,
+    proxy: CLIProxy | None = None,
+) -> Graphiti:
     genai_client = tracked_genai_client or raw_genai_client
     config = LLMConfig(
         model=settings.graphiti_model,
@@ -25,6 +32,7 @@ def create_graphiti(settings: Settings, raw_genai_client, tracked_genai_client=N
         config.api_key = settings.open_router_api_key
         llm_client = OpenRouterGraphitiClient(
             config,
+            proxy=proxy,
             reasoning_effort=settings.graphiti_reasoning_effort,
             small_reasoning_effort=settings.graphiti_small_reasoning_effort,
         )

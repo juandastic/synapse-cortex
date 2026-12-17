@@ -13,6 +13,7 @@ from graphiti_core.llm_client.config import LLMConfig
 from neo4j import AsyncGraphDatabase
 
 from app.api.routes import router
+from app.core.cliproxy import CLIProxy
 from app.core.config import (
     HYDRATION_MODEL,
     create_ai_studio_genai_client,
@@ -95,7 +96,8 @@ async def lifespan(app: FastAPI):
         graphiti_client = raw_genai_client
         generation_client = raw_genai_client
 
-    graphiti = create_graphiti(settings, raw_genai_client, graphiti_client)
+    proxy = CLIProxy.configured(settings)
+    graphiti = create_graphiti(settings, raw_genai_client, graphiti_client, proxy=proxy)
     logger.info(
         "Graphiti initialized: provider=%s model=%s small_model=%s max_coroutines=%s",
         settings.graphiti_provider,
@@ -158,6 +160,7 @@ async def lifespan(app: FastAPI):
             max_tokens=16384,
         ),
         reasoning_effort="medium",
+        proxy=proxy,
     )
     persisted = PersistedHydration(
         HydrationStore(neo4j_driver),
@@ -202,6 +205,7 @@ async def lifespan(app: FastAPI):
         settings.open_router_api_key,
         compact_history=settings.astra_compact_history,
         explicit_cache=settings.astra_explicit_cache,
+        proxy=proxy,
     )
     app.state.medical_consultant = MedicalConsultantClient(
         settings.open_router_api_key,
@@ -244,6 +248,8 @@ async def lifespan(app: FastAPI):
     await graphiti.close()
     if isinstance(graphiti.llm_client, OpenRouterGraphitiClient):
         await graphiti.llm_client.close()
+    if proxy:
+        await proxy.close()
     shutdown_posthog()
     shutdown_telemetry()
     logger.info("Synapse Cortex shutdown complete")

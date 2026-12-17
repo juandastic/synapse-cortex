@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import httpx
 import tiktoken
 
+from app.core.cliproxy import CLIProxy, fallback_on_outage
 from app.core.openrouter_usage import openrouter_usage_properties
 from app.core.posthog import capture_generation
 from app.schemas.models import ChatCompletionRequest
@@ -57,7 +58,10 @@ Key = tuple[str, str, bytes]
 
 
 class AstraHistory:
-    def __init__(self, client: httpx.AsyncClient, url: str, api_key: str):
+    def __init__(
+        self, client: httpx.AsyncClient, url: str, api_key: str, *, proxy: CLIProxy | None = None
+    ):
+        self.proxy = proxy
         self.client = client
         self.url = url
         self.api_key = api_key
@@ -156,26 +160,45 @@ class AstraHistory:
         usage = {}
         error = None
         finish_reason = None
+        proxy = (
+            self.proxy
+            if self.proxy and self.proxy.matches(key[0], SUMMARY_MODEL, background=True)
+            else None
+        )
+        messages = [
+            {"role": "system", "content": _PROMPT + (_SHORTER if shorter else "")},
+            {
+                "role": "user",
+                "content": json.dumps(dict(enumerate(replies, 1)), ensure_ascii=False),
+            },
+        ]
         try:
             async with asyncio.timeout(60):
-                response = await self.client.post(
-                    self.url,
-                    headers={"Authorization": f"Bearer {self.api_key}"},
-                    json={
-                        "model": SUMMARY_MODEL,
-                        "reasoning": {"effort": "none", "exclude": True},
-                        "max_tokens": 1850,
-                        "messages": [
-                            {"role": "system", "content": _PROMPT + (_SHORTER if shorter else "")},
-                            {
-                                "role": "user",
-                                "content": json.dumps(
-                                    dict(enumerate(replies, 1)), ensure_ascii=False
-                                ),
-                            },
-                        ],
-                    },
-                )
+                response = None
+                if proxy:
+                    with fallback_on_outage():
+                        response = (
+                            await proxy.http.post(
+                                "chat/completions",
+                                json={
+                                    "model": SUMMARY_MODEL.removeprefix("openai/"),
+                                    "reasoning_effort": "none",
+                                    "messages": messages,
+                                },
+                            )
+                        ).raise_for_status()
+                if response is None:
+                    proxy = None
+                    response = await self.client.post(
+                        self.url,
+                        headers={"Authorization": f"Bearer {self.api_key}"},
+                        json={
+                            "model": SUMMARY_MODEL,
+                            "reasoning": {"effort": "none", "exclude": True},
+                            "max_tokens": 1850,
+                            "messages": messages,
+                        },
+                    )
             response.raise_for_status()
             result = response.json()
             usage = result.get("usage") or {}
@@ -201,7 +224,7 @@ class AstraHistory:
                     key[0],
                     trace_id,
                     session_id=key[1],
-                    provider="openrouter",
+                    provider="cliproxy" if proxy else "openrouter",
                     model=SUMMARY_MODEL,
                     input_tokens=usage.get("prompt_tokens"),
                     output_tokens=usage.get("completion_tokens"),
