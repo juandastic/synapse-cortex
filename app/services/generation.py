@@ -12,9 +12,12 @@ import time
 import uuid
 from collections.abc import AsyncGenerator
 
+import aiohttp
 import httpx
 from google.genai import types
 from opentelemetry import trace
+from opentelemetry.instrumentation.utils import suppress_http_instrumentation
+from yarl import URL
 
 from app.core.gemini_failover import (
     VERTEX_CHAT_MODELS,
@@ -48,6 +51,7 @@ logger = logging.getLogger(__name__)
 # references, so without this the GC can drop tasks mid-execution.
 _background_tasks: set[asyncio.Task] = set()
 _MAX_GROUNDING_SOURCES_IN_RESPONSE = 10
+_MAX_PDF_BYTES = 10 * 1024 * 1024  # Match Convex upload validation.
 
 
 def _collect_grounding_metadata(
@@ -225,8 +229,11 @@ class GenerationService:
                 # When cache_name is present, the compilation is already in
                 # the Gemini cache as system_instruction — don't re-send it.
                 use_cache = active_cache_name is not None
+                # Keep downloaded parts local to this stream, including any cache retry.
+                pdf_parts: dict[str, types.Part] = {}
                 gemini_contents = await self._build_contents(
                     request,
+                    pdf_parts=pdf_parts,
                     inline_compilation=not use_cache,
                 )
                 set_span_attributes(
@@ -338,6 +345,7 @@ class GenerationService:
                         gemini_contents = await self._build_contents(
                             request,
                             inline_compilation=True,
+                            pdf_parts=pdf_parts,
                         )
                     return await _open_and_peek(
                         active_client,
@@ -391,6 +399,7 @@ class GenerationService:
                         gemini_contents = await self._build_contents(
                             request,
                             inline_compilation=True,
+                            pdf_parts=pdf_parts,
                         )
                         try:
                             stream_iter, first_chunk = await _open_and_peek(
@@ -734,7 +743,7 @@ class GenerationService:
                 "posthog_trace_id": trace_id,
             }
             if any(
-                part.file_data and part.file_data.mime_type == "application/pdf"
+                part.inline_data and part.inline_data.mime_type == "application/pdf"
                 for content in contents
                 for part in content.parts or []
             ):
@@ -805,7 +814,32 @@ class GenerationService:
             return str(reason.name).lower()
         return str(reason).lower()
 
-    async def _build_parts(self, content: str | list) -> list[types.Part]:
+    @staticmethod
+    async def _download_pdf(url: str) -> bytes:
+        """Read a signed R2 object without logging its URL or delegating the fetch to Gemini."""
+        timeout = aiohttp.ClientTimeout(total=30, connect=5)
+        data = bytearray()
+        # Preserve the exact signed path/query and keep credentials out of HTTP traces.
+        with suppress_http_instrumentation():
+            async with (
+                aiohttp.ClientSession(timeout=timeout, auto_decompress=False) as client,
+                client.get(URL(url, encoded=True), allow_redirects=False) as response,
+            ):
+                if response.status != 200:
+                    raise ValueError(f"PDF download failed (HTTP {response.status})")
+                if response.content_length is not None and response.content_length > _MAX_PDF_BYTES:
+                    raise ValueError("PDF exceeds size limit")
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    if len(data) + len(chunk) > _MAX_PDF_BYTES:
+                        raise ValueError("PDF exceeds size limit")
+                    data.extend(chunk)
+        if len(data) <= 5 or not data.startswith(b"%PDF-"):
+            raise ValueError("Invalid PDF")
+        return bytes(data)
+
+    async def _build_parts(
+        self, content: str | list, pdf_parts: dict[str, types.Part]
+    ) -> list[types.Part]:
         """
         Convert a message's content (string or multimodal array) into
         a list of Gemini Part objects.
@@ -818,9 +852,12 @@ class GenerationService:
             if item.type == "text":
                 parts.append(types.Part.from_text(text=item.text))
             elif item.type == "file":
-                parts.append(
-                    types.Part.from_uri(file_uri=item.file.file_data, mime_type="application/pdf")
-                )
+                url = item.file.file_data
+                if url not in pdf_parts:
+                    pdf_parts[url] = types.Part.from_bytes(
+                        data=await self._download_pdf(url), mime_type="application/pdf"
+                    )
+                parts.append(pdf_parts[url])
             elif item.type == "image_url":
                 image_bytes, mime_type = await self._download_image(item.image_url.url)
                 parts.append(types.Part.from_bytes(data=image_bytes, mime_type=mime_type))
@@ -831,6 +868,7 @@ class GenerationService:
         request: ChatCompletionRequest,
         *,
         inline_compilation: bool,
+        pdf_parts: dict[str, types.Part] | None = None,
     ) -> list[types.Content]:
         """Convert a ChatCompletionRequest into Gemini ``Content`` objects.
 
@@ -871,6 +909,8 @@ class GenerationService:
         )
 
         gemini_contents: list[types.Content] = []
+        if pdf_parts is None:
+            pdf_parts = {}
         pending_system = effective_system
         previous = request._previous_context
 
@@ -878,7 +918,7 @@ class GenerationService:
             if msg.role == "system":
                 continue
 
-            parts = await self._build_parts(msg.content)
+            parts = await self._build_parts(msg.content, pdf_parts)
 
             if connections and msg is request.messages[-1]:
                 parts.insert(

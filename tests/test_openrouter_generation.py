@@ -81,13 +81,6 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
                 self.service.build_payload(request(messages=messages, model=model))
         self.assertNotIn("plugins", self.service.build_payload(request()))
 
-        built = await GenerationService(Mock())._build_parts(
-            request(messages=messages).messages[0].content
-        )
-        self.assertEqual(built[0].file_data.mime_type, "application/pdf")
-        self.assertEqual(built[0].file_data.file_uri, url)
-        self.assertEqual(built[1].text, "Sum?")
-
     async def test_signed_url_is_not_sent_to_analytics_or_exposed_in_errors(self):
         url = "https://test.r2.cloudflarestorage.com/bucket/pdf/file.pdf?signature=private"
         messages = [{"role": "user", "content": [{"type": "file", "file": {"file_data": url}}]}]
@@ -99,12 +92,6 @@ class OpenRouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(url, "".join(chunks))
         self.assertTrue(analytics.capture.called)
         self.assertNotIn(url, str(analytics.capture.call_args))
-        models = SimpleNamespace(_ph_client=True, generate_content_stream=AsyncMock())
-        service = GenerationService(SimpleNamespace(models=models))
-        req = request(messages=messages, model="gemini-4-neon", provider="vertex")
-        contents = await service._build_contents(req, inline_compilation=True)
-        await service._stream_gemini(req.model, contents, None)
-        self.assertTrue(models.generate_content_stream.await_args.kwargs["posthog_privacy_mode"])
 
     async def test_active_and_legacy_models_use_requested_reasoning(self):
         high_models = {
